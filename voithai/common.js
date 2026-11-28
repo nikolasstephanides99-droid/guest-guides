@@ -29,14 +29,14 @@ const ico=(n,c)=>'<svg class="i'+(c?' '+c:'')+'" viewBox="0 0 24 24" aria-hidden
 const WAICON='<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2zm0 18.2a8.2 8.2 0 0 1-4.2-1.2l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1 1 12 20.2zm4.5-6.1c-.2-.1-1.5-.7-1.7-.8-.2-.1-.4-.1-.6.1l-.8 1c-.1.2-.3.2-.5.1a6.7 6.7 0 0 1-3.3-2.9c-.3-.4.2-.4.7-1.4.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.6-.4h-.5a1 1 0 0 0-.7.3 3 3 0 0 0-.9 2.2 5.2 5.2 0 0 0 1.1 2.7 11.9 11.9 0 0 0 4.6 4c1.7.7 2.4.8 3.2.7.5-.1 1.5-.6 1.8-1.2.2-.6.2-1.1.1-1.2l-.4-.3z"/></svg>';
 const COMMON={
  el:{chipA:"Νέο ραντεβού",chipAs:"Πέμπτη 18:30 · επιβεβαιώθηκε",chipB:"Υπενθύμιση στάλθηκε",chipBs:"στον πελάτη, 1 μέρα πριν",chipC:"Απάντησε στις 23:47",chipCs:"ενώ εσύ κοιμόσουν",profE:"Επαγγέλματα",profL:"Κάθε επάγγελμα έχει δικές του ερωτήσεις. Ο βοηθός ρυθμίζεται με τις δικές σου υπηρεσίες, τιμές και κανόνες.",probL:"Κάθε μήνυμα χωρίς απάντηση είναι πελάτης που πάει αλλού.",featL:"Ένας βοηθός που ξέρει την επιχείρησή σου και δουλεύει όσο εσύ είσαι απασχολημένος.",home:"Αρχική",cta:"Μίλα μαζί μας στο WhatsApp",navHow:"Πώς δουλεύει",navPrice:"Τιμή",navFaq:"Ερωτήσεις",online:"online",typeMsg:"Μήνυμα",
-  pill:"Για επιχειρήσεις στην Κύπρο · ΕΛ / EN / RU",
+  pill:"Για επιχειρήσεις στην Κύπρο · ΕΛ / EN / RU / HE",
   reassure:["Στήσιμο σε 1 εβδομάδα","14 μέρες δωρεάν","Χωρίς δέσμευση"],
-  stats:[["24/7","απαντά, και αργίες"],["3","γλώσσες: ΕΛ, EN, RU"],["1 εβδ.","μέχρι να λειτουργεί"],["14 μέρες","δωρεάν δοκιμή"]],
+  stats:[["24/7","απαντά, και αργίες"],["4","γλώσσες: ΕΛ, EN, RU, HE"],["1 εβδ.","μέχρι να λειτουργεί"],["14 μέρες","δωρεάν δοκιμή"]],
   probE:"Το πρόβλημα",featE:"Η λύση",howE:"Διαδικασία",cmpE:"Σύγκριση",priceE:"Τιμή",faqE:"Ερωτήσεις",
   howT:"Από το πρώτο μήνυμα μέχρι να δουλεύει: 4 βήματα",
   steps:[["Μας γράφεις","Ένα μήνυμα στο WhatsApp. Σε 15 λεπτά καταλαβαίνουμε τι χρειάζεσαι."],["Μας δίνεις τα στοιχεία","Ωράριο, υπηρεσίες, τιμές, συχνές ερωτήσεις. Τίποτα τεχνικό."],["Το στήνουμε εμείς","Στο WhatsApp της επιχείρησής σου, μέσα σε 1 εβδομάδα."],["Το δοκιμάζεις 14 μέρες","Συνεχίζεις μόνο αν σου φέρνει ραντεβού."]],
   cmpT:"Δεν αντικαθιστά τη γραμματέα σου. Την καλύπτει.",cmpL:"Όταν είναι στο τηλέφωνο, σε διάλειμμα ή εκτός ωραρίου, ο βοηθός απαντά για εκείνη.",
-  cmp:[["","Επιπλέον υπάλληλος","VoithAI"],["Κόστος","€1.000+ τον μήνα","Μικρό μηνιαίο πάγιο"],["Διαθεσιμότητα","~40 ώρες την εβδομάδα","24 ώρες, 7 μέρες"],["Γλώσσες","Συνήθως 1–2","Ελληνικά, Αγγλικά, Ρωσικά"],["Χρόνος απάντησης","Όταν προλάβει","Σε δευτερόλεπτα"],["Άδειες, ασθένειες","Ναι","Ποτέ"]],
+  cmp:[["","Επιπλέον υπάλληλος","VoithAI"],["Κόστος","€1.000+ τον μήνα","Μικρό μηνιαίο πάγιο"],["Διαθεσιμότητα","~40 ώρες την εβδομάδα","24 ώρες, 7 μέρες"],["Γλώσσες","Συνήθως 1–2","Ελληνικά, Αγγλικά, Ρωσικά, Εβραϊκά"],["Χρόνος απάντησης","Όταν προλάβει","Σε δευτερόλεπτα"],["Άδειες, ασθένειες","Ναι","Ποτέ"]],
   cmpNote:"Ό,τι δεν ξέρει ή είναι επείγον, ο βοηθός το περνά σε άνθρωπο. Δεν μαντεύει ποτέ.",
   priceT:"Μία απλή τιμή. Χωρίς ψιλά γράμματα.",priceH:"Όλα όσα χρειάζεσαι",setup:"εφάπαξ στήσιμο",monthly:"/ μήνα",trialB:"Πρώτες 14 μέρες δωρεάν. Αν δεν σου φέρει ραντεβού, δεν πληρώνεις τίποτα.",
   inclT:"Τι περιλαμβάνεται",
@@ -44,14 +44,14 @@ const COMMON={
   faqT:"Συχνές ερωτήσεις",finalT:"Θες να το δεις με τα στοιχεία της επιχείρησής σου;",finalP:"Στείλε ένα μήνυμα. Σου στήνουμε δοκιμαστική εκδοχή και τη δοκιμάζεις πριν αποφασίσεις.",
   foot:"VoithAI · AI βοηθοί για επιχειρήσεις στην Κύπρο",waMsg:"Γεια σας, ενδιαφέρομαι για τον AI βοηθό VoithAI",more:"Δες περισσότερα"},
  en:{chipA:"New booking",chipAs:"Thursday 18:30 · confirmed",chipB:"Reminder sent",chipBs:"to the customer, 1 day before",chipC:"Replied at 23:47",chipCs:"while you were asleep",profE:"Professions",profL:"Every profession has its own questions. The assistant is set up with your services, prices and rules.",probL:"Every unanswered message is a customer going elsewhere.",featL:"An assistant that knows your business and works while you are busy.",home:"Home",cta:"Message us on WhatsApp",navHow:"How it works",navPrice:"Pricing",navFaq:"FAQ",online:"online",typeMsg:"Message",
-  pill:"For businesses in Cyprus · GR / EN / RU",
+  pill:"For businesses in Cyprus · GR / EN / RU / HE",
   reassure:["Set up in 1 week","14 days free","No commitment"],
-  stats:[["24/7","answers, holidays too"],["3","languages: GR, EN, RU"],["1 week","until it's live"],["14 days","free trial"]],
+  stats:[["24/7","answers, holidays too"],["4","languages: GR, EN, RU, HE"],["1 week","until it's live"],["14 days","free trial"]],
   probE:"The problem",featE:"The solution",howE:"Process",cmpE:"Comparison",priceE:"Pricing",faqE:"FAQ",
   howT:"From first message to live: 4 steps",
   steps:[["You message us","One WhatsApp message. In 15 minutes we understand what you need."],["You send the details","Hours, services, prices, common questions. Nothing technical."],["We set it up","On your business WhatsApp, within 1 week."],["You try it for 14 days","Keep it only if it brings you bookings."]],
   cmpT:"It doesn't replace your receptionist. It covers for them.",cmpL:"When they're on the phone, on a break or off the clock, the assistant answers.",
-  cmp:[["","Extra employee","VoithAI"],["Cost","€1,000+ a month","A small monthly fee"],["Availability","~40 hours a week","24 hours, 7 days"],["Languages","Usually 1–2","Greek, English, Russian"],["Reply time","When they can","Seconds"],["Leave, sick days","Yes","Never"]],
+  cmp:[["","Extra employee","VoithAI"],["Cost","€1,000+ a month","A small monthly fee"],["Availability","~40 hours a week","24 hours, 7 days"],["Languages","Usually 1–2","Greek, English, Russian, Hebrew"],["Reply time","When they can","Seconds"],["Leave, sick days","Yes","Never"]],
   cmpNote:"Anything it doesn't know or anything urgent goes to a human. It never guesses.",
   priceT:"One simple price. No small print.",priceH:"Everything you need",setup:"one-off setup",monthly:"/ month",trialB:"First 14 days free. If it brings you no bookings, you pay nothing.",
   inclT:"What's included",
@@ -59,20 +59,21 @@ const COMMON={
   faqT:"Frequently asked questions",finalT:"Want to see it with your business's details?",finalP:"Send a message. We'll set up a trial version and you test it before you decide.",
   foot:"VoithAI · AI assistants for Cyprus businesses",waMsg:"Hi, I'm interested in the VoithAI assistant",more:"Learn more"},
  ru:{chipA:"Новая запись",chipAs:"Четверг 18:30 · подтверждено",chipB:"Напоминание отправлено",chipBs:"клиенту, за 1 день",chipC:"Ответил в 23:47",chipCs:"пока вы спали",profE:"Профессии",profL:"У каждой профессии свои вопросы. Ассистент настраивается под ваши услуги, цены и правила.",probL:"Каждое сообщение без ответа — клиент, который ушёл к другим.",featL:"Ассистент, который знает ваш бизнес и работает, пока вы заняты.",home:"Главная",cta:"Напишите нам в WhatsApp",navHow:"Как работает",navPrice:"Цена",navFaq:"Вопросы",online:"в сети",typeMsg:"Сообщение",
-  pill:"Для бизнеса на Кипре · GR / EN / RU",
+  pill:"Для бизнеса на Кипре · GR / EN / RU / HE",
   reassure:["Настройка за 1 неделю","14 дней бесплатно","Без обязательств"],
-  stats:[["24/7","отвечает, и в праздники"],["3","языка: GR, EN, RU"],["1 нед.","до запуска"],["14 дней","бесплатно"]],
+  stats:[["24/7","отвечает, и в праздники"],["4","языка: GR, EN, RU, HE"],["1 нед.","до запуска"],["14 дней","бесплатно"]],
   probE:"Проблема",featE:"Решение",howE:"Процесс",cmpE:"Сравнение",priceE:"Цена",faqE:"Вопросы",
   howT:"От первого сообщения до запуска: 4 шага",
   steps:[["Вы пишете нам","Одно сообщение в WhatsApp. За 15 минут понимаем, что нужно."],["Присылаете данные","Часы работы, услуги, цены, частые вопросы. Ничего технического."],["Мы всё настраиваем","В WhatsApp вашего бизнеса, за 1 неделю."],["14 дней пробуете","Продолжаете, только если он приносит записи."]],
   cmpT:"Он не заменяет администратора. Он его подстраховывает.",cmpL:"Когда администратор на звонке, на перерыве или после работы, отвечает ассистент.",
-  cmp:[["","Ещё один сотрудник","VoithAI"],["Стоимость","€1 000+ в месяц","Небольшая абонплата"],["Доступность","~40 часов в неделю","24 часа, 7 дней"],["Языки","Обычно 1–2","Греческий, английский, русский"],["Скорость ответа","Когда успеет","Секунды"],["Отпуска, больничные","Да","Никогда"]],
+  cmp:[["","Ещё один сотрудник","VoithAI"],["Стоимость","€1 000+ в месяц","Небольшая абонплата"],["Доступность","~40 часов в неделю","24 часа, 7 дней"],["Языки","Обычно 1–2","Греческий, английский, русский, иврит"],["Скорость ответа","Когда успеет","Секунды"],["Отпуска, больничные","Да","Никогда"]],
   cmpNote:"Всё, чего он не знает, и всё срочное передаётся человеку. Он никогда не угадывает.",
   priceT:"Одна простая цена. Без мелкого шрифта.",priceH:"Всё, что нужно",setup:"разовая настройка",monthly:"/ месяц",trialB:"Первые 14 дней бесплатно. Нет записей, нет оплаты.",
   inclT:"Что входит",
   incl:["Подключение к WhatsApp вашего бизнеса","Настройка под ваши услуги и цены","Автоматическая запись и напоминания","Сигнал вам о срочных случаях","Изменение цен и часов в любое время","Поддержка прямо в WhatsApp"],
   faqT:"Частые вопросы",finalT:"Хотите увидеть его с данными вашего бизнеса?",finalP:"Напишите нам. Мы настроим пробную версию, и вы проверите её до решения.",
-  foot:"VoithAI · AI-ассистенты для бизнеса на Кипре",waMsg:"Здравствуйте, меня интересует ассистент VoithAI",more:"Подробнее"}
+  foot:"VoithAI · AI-ассистенты для бизнеса на Кипре",waMsg:"Здравствуйте, меня интересует ассистент VoithAI",more:"Подробнее"},
+ he:{"chipA": "תור חדש", "chipAs": "יום חמישי 18:30 · אושר", "chipB": "תזכורת נשלחה", "chipBs": "ללקוח, יום לפני", "chipC": "ענתה ב-23:47", "chipCs": "בזמן שישנתם", "profE": "מקצועות", "profL": "לכל מקצוע יש שאלות משלו. מזכירת ה-AI מוגדרת לפי השירותים, המחירים והכללים שלכם.", "probL": "כל הודעה שלא נענתה היא לקוח שהולך למקום אחר.", "featL": "עוזרת שמכירה את העסק שלכם ועובדת בזמן שאתם עסוקים.", "home": "דף הבית", "cta": "דברו איתנו בוואטסאפ", "navHow": "איך זה עובד", "navPrice": "מחיר", "navFaq": "שאלות", "online": "מחובר/ת", "typeMsg": "הודעה", "pill": "לעסקים בקפריסין · GR / EN / RU / HE", "reassure": ["הקמה תוך שבוע", "14 יום חינם", "ללא התחייבות"], "stats": [["24/7", "עונה, גם בחגים"], ["4", "שפות: GR, EN, RU, HE"], ["שבוע", "עד שזה פועל"], ["14 יום", "ניסיון חינם"]], "probE": "הבעיה", "featE": "הפתרון", "howE": "התהליך", "cmpE": "השוואה", "priceE": "מחיר", "faqE": "שאלות", "howT": "מההודעה הראשונה ועד שזה פועל: 4 שלבים", "steps": [["אתם כותבים לנו", "הודעת וואטסאפ אחת. תוך 15 דקות נבין מה אתם צריכים."], ["אתם שולחים את הפרטים", "שעות פעילות, שירותים, מחירים, שאלות נפוצות. שום דבר טכני."], ["אנחנו מקימים הכול", "בוואטסאפ של העסק שלכם, תוך שבוע."], ["14 יום ניסיון", "ממשיכים רק אם זה מביא לכם תורים."]], "cmpT": "היא לא מחליפה את המזכירה שלכם. היא מגבה אותה.", "cmpL": "כשהמזכירה בטלפון, בהפסקה או אחרי שעות העבודה, מזכירת ה-AI עונה במקומה.", "cmp": [["", "עובד נוסף", "VoithAI"], ["עלות", "€1,000+ בחודש", "תשלום חודשי קטן"], ["זמינות", "כ-40 שעות בשבוע", "24 שעות, 7 ימים"], ["שפות", "בדרך כלל 1–2", "יוונית, אנגלית, רוסית, עברית"], ["זמן תגובה", "כשמתפנים", "שניות"], ["חופשות, מחלות", "כן", "אף פעם"]], "cmpNote": "כל מה שהיא לא יודעת או שדחוף עובר לאדם. היא אף פעם לא מנחשת.", "priceT": "מחיר אחד פשוט.", "priceH": "כל מה שצריך", "setup": "הקמה חד-פעמית", "monthly": "/ חודש", "trialB": "14 הימים הראשונים חינם.", "inclT": "מה כלול", "incl": [], "faqT": "שאלות נפוצות", "finalT": "רוצים לראות את זה עם הפרטים של העסק שלכם?", "finalP": "שלחו הודעה. נקים לכם גרסת ניסיון ותבדקו אותה לפני שתחליטו.", "foot": "VoithAI · עוזרי AI לעסקים בקפריסין", "waMsg": "Hi, I'm interested in an AI receptionist (phone & WhatsApp) for my business / שלום, אני מעוניין/ת במזכירת AI (טלפון ו-WhatsApp) לעסק שלי", "more": "לפרטים נוספים"}
 };
 let lang="el";
 try{const q=new URLSearchParams(location.search).get("lang");const s=localStorage.getItem("vlang");lang=COMMON[q]?q:(COMMON[s]?s:"el");}catch(e){}
@@ -114,7 +115,7 @@ function reveal(){
  els.forEach(e=>io.observe(e));
 }
 function render(){
- document.documentElement.lang=lang;document.title=t("title");
+ document.documentElement.lang=lang;document.documentElement.dir=lang==="he"?"rtl":"ltr";document.title=t("title");
  const h=document.getElementById("h1");if(h)h.innerHTML=esc(t("h1"))+" <em>"+esc(t("h1em"))+"</em>";
  document.querySelectorAll("[data-t]").forEach(e=>{const v=t(e.dataset.t);if(v!==undefined)e.textContent=v;});
  document.querySelectorAll("[data-r]").forEach(e=>{const v=t(e.dataset.r);if(v)e.innerHTML=R[e.dataset.r](v);});

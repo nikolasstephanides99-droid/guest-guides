@@ -18,14 +18,14 @@ Object.assign(I,{
 });
 const PR=window.PROFS,byId=Object.fromEntries(PR.map(p=>[p.id,p]));
 const QT=[
- {el:"Ιατρεία & Υγεία",en:"Health & clinics",ru:"Медицина",ids:["medical","dental","physio","vet"]},
- {el:"Αισθητική & Κομμωτήρια",en:"Beauty & hair",ru:"Красота и салоны",ids:["aesth","hair"]},
- {el:"Τεχνικοί & Μάστορες",en:"Tradespeople",ru:"Мастера",ids:["trades"]},
- {el:"Δικηγόροι & Λογιστές",en:"Lawyers & accountants",ru:"Юристы и бухгалтеры",ids:["legal"]},
- {el:"Εστίαση & Τουρισμός",en:"Food & tourism",ru:"Рестораны и туризм",ids:["food","stay"]},
- {el:"Real Estate",en:"Real estate",ru:"Недвижимость",ids:["estate"]},
- {el:"Συνεργεία",en:"Garages",ru:"Автосервисы",ids:["garage"]},
- {el:"Άλλο επάγγελμα",en:"Other profession",ru:"Другая профессия",ids:["other"]}];
+ {el:"Ιατρεία & Υγεία",en:"Health & clinics",ru:"Медицина",he:"רפואה ובריאות",ids:["medical","dental","physio","vet"]},
+ {el:"Αισθητική & Κομμωτήρια",en:"Beauty & hair",ru:"Красота и салоны",he:"יופי ומספרות",ids:["aesth","hair"]},
+ {el:"Τεχνικοί & Μάστορες",en:"Tradespeople",ru:"Мастера",he:"בעלי מקצוע",ids:["trades"]},
+ {el:"Δικηγόροι & Λογιστές",en:"Lawyers & accountants",ru:"Юристы и бухгалтеры",he:"עורכי דין ורו\"ח",ids:["legal"]},
+ {el:"Εστίαση & Τουρισμός",en:"Food & tourism",ru:"Рестораны и туризм",he:"מסעדות ותיירות",ids:["food","stay"]},
+ {el:"Real Estate",en:"Real estate",ru:"Недвижимость",he:"נדל\"ן",ids:["estate"]},
+ {el:"Συνεργεία",en:"Garages",ru:"Автосервисы",he:"מוסכים",ids:["garage"]},
+ {el:"Άλλο επάγγελμα",en:"Other profession",ru:"Другая профессия",he:"מקצוע אחר",ids:["other"]}];
 let group=-1;
 const norm=s=>String(s).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g,"");
 let cur="other",query="";
@@ -52,7 +52,7 @@ function cards(){
  return shown;
 }
 function tags(){$("qtags").innerHTML=QT.map((g,i)=>'<button data-g="'+i+'"'+(i===group?' class="on"':'')+'>'+esc(g[lang])+'</button>').join("");}
-function waHref(id){const m=t("waMsg")+(id==="other"?".":": "+byId[id][lang].n);return "https://wa.me/"+WA+"?text="+encodeURIComponent(m);}
+function waHref(id){const m=t("waMsg")+(id==="other"?".":": "+byId[id][lang].n+(lang==="he"?" ("+byId[id].en.n+")":""));return "https://wa.me/"+WA+"?text="+encodeURIComponent(m);}
 
 // call tab
 const aud=$("aud");let tick;
@@ -75,7 +75,7 @@ document.querySelectorAll("[data-cl]").forEach(b=>b.onclick=()=>setClang(b.datas
 // ROI
 function roi(){
  const m=+$("rMissed").value,v=+$("rValue").value,c=+$("rConv").value;
- const loc={el:"el-GR",en:"en-GB",ru:"ru-RU"}[lang];const eur=n=>"€"+Math.round(n).toLocaleString(loc);
+ const loc={el:"el-GR",en:"en-GB",ru:"ru-RU",he:"he-IL"}[lang];const eur=n=>"€"+Math.round(n).toLocaleString(loc);
  $("vMissed").textContent=m;$("vValue").textContent=eur(v);$("vConv").textContent=c+"%";
  $("roiSum").innerHTML=esc(eur(m*26*c/100*v))+' <small>'+esc(t("roiPer"))+'</small>';
  $("roiPay").textContent=t("roiPay");
