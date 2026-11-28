@@ -267,3 +267,15 @@ button.card:hover{transform:translateY(-3px);border-color:color-mix(in srgb,var(
 @media (max-width:860px){.dtabs{margin-bottom:22px}}
 @media (max-width:420px){.dtabs button{padding:8px 10px;font-size:13px;white-space:nowrap}}
 @media (max-width:560px){.grid.cats{gap:10px}.grid.cats .pcard{padding:16px}.pcard h3{margin:10px 0 2px}.pact{padding-top:12px}}
+
+/* Hebrew / RTL */
+html[lang="he"] body,html[lang="he"] h1,html[lang="he"] h2,html[lang="he"] h3,html[lang="he"] .price,html[lang="he"] .stat b,html[lang="he"] .roiout strong,html[lang="he"] button,html[lang="he"] input{font-family:"Heebo","Inter",system-ui,sans-serif}
+html[lang="he"] h1{letter-spacing:-.5px}
+[dir="rtl"] .brand,[dir="rtl"] .langs,[dir="rtl"] .bigword{direction:ltr}
+[dir="rtl"] .msg time{text-align:left}
+[dir="rtl"] .tag{right:auto;left:20px}
+[dir="rtl"] .more svg.i,[dir="rtl"] .dlink svg.i,[dir="rtl"] .crumb svg.i{transform:scaleX(-1)}
+[dir="rtl"] .wabar span svg.i{transform:scaleX(-1)}
+[dir="rtl"] button.card{text-align:right}
+[dir="rtl"] .roicta{align-self:flex-start}
+[dir="rtl"] .msg.in{border-radius:10px;border-top-right-radius:3px}[dir="rtl"] .msg.out{border-radius:10px;border-top-left-radius:3px}
