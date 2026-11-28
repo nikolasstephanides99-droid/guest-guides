@@ -203,3 +203,67 @@ h1 em{background:linear-gradient(90deg,var(--accent),color-mix(in srgb,var(--acc
 
 .wi{display:inline-flex}.wi svg{width:20px;height:20px}
 .stage{padding:30px 0}
+
+/* hub: profession finder, demo tabs, call view, ROI */
+.finder{margin:0 0 22px;max-width:560px}
+.search{display:flex;align-items:center;gap:10px;background:var(--card);border:1.5px solid var(--line);border-radius:14px;padding:0 14px;box-shadow:var(--shadow);transition:border-color .2s}
+.search:focus-within{border-color:var(--accent)}
+.search span{display:flex;color:var(--faint)}
+.search input{flex:1;min-width:0;border:0;background:transparent;color:var(--ink);font:500 16px/1.2 "Inter",system-ui,sans-serif;padding:15px 0;outline:0}
+.qtags{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}
+.qtags button{border:1px solid var(--line);background:var(--card);color:var(--muted);border-radius:99px;padding:6px 12px;font:600 13.5px/1.2 "Inter",system-ui,sans-serif;cursor:pointer}
+.qtags button:hover{color:var(--ink);border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+.qtags button.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.demo{display:flex;flex-direction:column;align-items:center;min-width:0}
+.dtabs{display:flex;gap:4px;background:var(--soft2);border:1px solid var(--line);padding:4px;border-radius:12px;position:relative;z-index:5}
+.dtabs button{display:flex;align-items:center;gap:7px;border:0;background:transparent;color:var(--muted);padding:8px 14px;border-radius:9px;cursor:pointer;font:600 14px/1 "Inter",system-ui,sans-serif}
+.dtabs button svg.i{width:17px;height:17px}
+.dtabs button.on{background:var(--card);color:var(--accent);box-shadow:var(--shadow)}
+.dlink{display:inline-flex;align-items:center;gap:6px;font-weight:700;font-size:14.5px;color:var(--accent);text-decoration:none;margin-top:4px}
+.dlink svg.i{width:16px;height:16px}
+.screen{position:relative}
+.callview{display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:40px 22px 24px;text-align:center;color:#fff;
+ background:radial-gradient(120% 70% at 50% 25%,#14806f,#0a2f2a 70%)}
+.screen.call .callview{display:flex}
+.cav{width:92px;height:92px;border-radius:50%;display:grid;place-items:center;background:rgba(255,255,255,.12);box-shadow:0 0 0 10px rgba(255,255,255,.06),0 0 0 22px rgba(255,255,255,.03);margin-bottom:10px}
+.cav svg{width:54px;height:54px}
+.callview b{font-size:16px}.callview small{opacity:.75;font-variant-numeric:tabular-nums}
+.wave{display:flex;gap:4px;align-items:center;height:34px;margin:6px 0}
+.wave i{width:4px;height:8px;border-radius:2px;background:rgba(255,255,255,.7)}
+.wave.on i{animation:wv 1s ease-in-out infinite}
+.wave i:nth-child(2){animation-delay:.1s}.wave i:nth-child(3){animation-delay:.3s}.wave i:nth-child(4){animation-delay:.15s}.wave i:nth-child(5){animation-delay:.4s}.wave i:nth-child(6){animation-delay:.2s}.wave i:nth-child(7){animation-delay:.05s}
+@keyframes wv{50%{height:30px}}
+.cplay{width:64px;height:64px;border-radius:50%;border:0;background:#25d366;color:#fff;display:grid;place-items:center;cursor:pointer;box-shadow:0 10px 24px -8px rgba(0,0,0,.5)}
+.cplay svg.i{width:28px;height:28px;stroke:none}
+.clang{display:flex;gap:4px;background:rgba(255,255,255,.1);padding:3px;border-radius:9px;margin-top:6px}
+.clang button{border:0;background:transparent;color:rgba(255,255,255,.75);padding:5px 10px;border-radius:7px;cursor:pointer;font:600 12.5px/1 "Inter",system-ui,sans-serif}
+.clang button.on{background:#fff;color:#0a2f2a}
+.callview p{font-size:12px;line-height:1.45;opacity:.75;margin:8px 0 0}
+.grid.cats{grid-template-columns:repeat(auto-fill,minmax(220px,1fr))}
+button.card{font:inherit;color:inherit;text-align:left;cursor:pointer;display:flex;flex-direction:column;transition:transform .2s,border-color .2s,box-shadow .2s}
+button.card:hover{transform:translateY(-3px);border-color:color-mix(in srgb,var(--accent) 35%,var(--line))}
+.pcard.on{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 30%,transparent),var(--shadow)}
+.pcard.hide{display:none}
+.pcard.custom{border-style:dashed;background:var(--soft)}
+.nomatch{margin:16px 0 0;color:var(--muted);font-weight:600}
+.steps.three{grid-template-columns:repeat(3,1fr)}@media (max-width:760px){.steps.three{grid-template-columns:1fr}}
+.roi{margin-top:28px;display:grid;grid-template-columns:1.2fr .8fr;gap:0;background:var(--card);border:1px solid var(--line);border-radius:20px;overflow:hidden;box-shadow:var(--shadow)}
+@media (max-width:760px){.roi{grid-template-columns:1fr}}
+.roiin{padding:24px}.roiin h3{margin:0 0 16px;font-size:20px}
+.roiin label{display:grid;grid-template-columns:1fr auto;gap:4px 12px;margin-bottom:16px;font-size:15px;color:var(--muted)}
+.roiin label b{color:var(--ink);font-variant-numeric:tabular-nums}
+.roiin input{grid-column:1/-1;width:100%;accent-color:var(--accent);height:28px}
+.roiout{padding:24px;background:linear-gradient(150deg,var(--accent),var(--accent2));color:var(--accent-ink);display:flex;flex-direction:column;justify-content:center;gap:6px}
+.roiout strong{font:800 clamp(34px,5vw,46px)/1.05 "Commissioner",sans-serif;letter-spacing:-1px}
+.roiout strong small{font:600 16px "Inter",sans-serif;opacity:.85;letter-spacing:0}
+.roiout p{margin:4px 0 0;font-weight:600}.roiout small{opacity:.8;font-size:13px}
+.pact{margin-top:auto;padding-top:16px;display:flex;flex-direction:column;align-items:flex-start;gap:10px}
+.pact .more{margin:0;padding:0;border:0;background:none;cursor:pointer;font-family:inherit}
+.btn.cwa{background:#1fa855;color:#fff;padding:9px 14px;font-size:14px;border-radius:10px;box-shadow:none;gap:7px}
+.btn.cwa:hover{background:#178a45}
+.btn.cwa .wi svg{width:17px;height:17px}
+.roicta{margin-top:14px;align-self:flex-start;background:#fff;color:#0a5f53}
+.roicta:hover{background:#f0faf7}
+@media (max-width:860px){.dtabs{margin-bottom:22px}}
+@media (max-width:420px){.dtabs button{padding:8px 10px;font-size:13px;white-space:nowrap}}
+@media (max-width:560px){.grid.cats{gap:10px}.grid.cats .pcard{padding:16px}.pcard h3{margin:10px 0 2px}.pact{padding-top:12px}}
