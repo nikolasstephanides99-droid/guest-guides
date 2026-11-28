@@ -28,7 +28,7 @@ const QT=[
  {el:"Άλλο επάγγελμα",en:"Other profession",ru:"Другая профессия",he:"מקצוע אחר",ids:["other"]}];
 let group=-1;
 const norm=s=>String(s).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g,"");
-let cur="other",query="";
+let cur="other",query="",biz="",sim=null;
 const $=id=>document.getElementById(id);
 
 function pick(id,scroll){
@@ -38,7 +38,7 @@ function pick(id,scroll){
  document.querySelectorAll(".pcard").forEach(b=>b.classList.toggle("on",b.dataset.p===id));
  const dl=$("dlink");
  if(p.link){dl.hidden=false;dl.href=p.link+"?lang="+lang;dl.innerHTML=esc(t("pageLink")+" "+p[lang].n)+ico("arrow");}else dl.hidden=true;
- setTab("chat");playChat();
+ setTab("chat");sim=null;simBtns();playChat();
  if(scroll){const d=$("demo").getBoundingClientRect();if(d.top<60||d.bottom>innerHeight)$("demo").scrollIntoView({behavior:"smooth",block:"center"});}
 }
 function cards(){
@@ -52,7 +52,7 @@ function cards(){
  return shown;
 }
 function tags(){$("qtags").innerHTML=QT.map((g,i)=>'<button data-g="'+i+'"'+(i===group?' class="on"':'')+'>'+esc(g[lang])+'</button>').join("");}
-function waHref(id){const m=t("waMsg")+(id==="other"?".":": "+byId[id][lang].n+(lang==="he"?" ("+byId[id].en.n+")":""));return "https://wa.me/"+WA+"?text="+encodeURIComponent(m);}
+function waHref(id){const b=biz.trim();const m=t("waMsg")+(id==="other"?"":": "+byId[id][lang].n+(lang==="he"?" ("+byId[id].en.n+")":""))+(b?" | "+SIM[lang].bl+": "+b:"")+".";return "https://wa.me/"+WA+"?text="+encodeURIComponent(m);}
 
 // call tab
 const aud=$("aud");let tick;
@@ -93,9 +93,67 @@ document.addEventListener("click",e=>{
  if(e.target.closest("a"))return;
  const b=e.target.closest("[data-p]");if(b)pick(b.dataset.p,true);});
 
+// live business preview + chat simulator + comparison (texts per language)
+const EN4={q:"Do you speak English?",a:"Of course! 😊 I reply in Greek, English, Russian and Hebrew. Tomorrow I have 10:30 or 17:00. Which suits you?",c:"17:00 please",ok:"Booked ✅ Tomorrow at 17:00. I'll send you a reminder the day before."};
+const SIM={
+ el:{bl:"Επιχείρηση",bizL:"Γράψτε το όνομα της επιχείρησής σας για ζωντανή προεπισκόπηση",bizPh:"π.χ. Οδοντιατρείο Παπαδόπουλος",simL:"Δοκιμάστε το: πατήστε μια ερώτηση",
+  w0:"Γεια σας! 👋 Είμαι η AI γραμματέας. Πώς μπορώ να βοηθήσω;",w:"Γεια σας! 👋 Είμαι η AI γραμματέας για «{b}». Πώς μπορώ να βοηθήσω;",ok:"Κλείστηκε ✅ Αύριο 17:00. Θα σας στείλω υπενθύμιση μια μέρα πριν.",
+  q:[{q:"Έχετε διαθεσιμότητα αύριο;",a:"Ναι! Αύριο έχω ελεύθερο 10:30 ή 17:00. Ποια ώρα σας βολεύει;",c:"17:00"},
+   {q:"Ποιες είναι οι τιμές σας;",a:"Σας στέλνω τον τιμοκατάλογο 📋 Θέλετε να κλείσουμε και ραντεβού; Αύριο έχω 10:30 ή 17:00.",c:"Αύριο 17:00"},
+   {q:"Πού βρίσκεστε;",a:"Σας στέλνω την τοποθεσία μας στον χάρτη 📍 Να σας κλείσω ραντεβού; Αύριο έχω 10:30 ή 17:00.",c:"Ναι, 17:00"},EN4],
+  cmp:[["","Παραδοσιακή γραμματέας","VoithAI"],["Ωράριο","Ωράριο γραφείου, ~40 ώρες την εβδομάδα","24/7, και αργίες"],["Γλώσσες","Συνήθως 1–2","4: Ελληνικά, Αγγλικά, Ρωσικά, Εβραϊκά"],["Ταυτόχρονες κλήσεις & μηνύματα","Ένα τη φορά","Πολλά ταυτόχρονα"],["Άδειες, ασθένειες","Ναι, θέλει αντικατάσταση","Μηδέν"],["Εγκατάσταση","Αγγελία, συνεντεύξεις, εκπαίδευση: εβδομάδες","Σε 24 ώρες"],["Χρόνος απάντησης","Όταν προλάβει","Σε δευτερόλεπτα"],["Κόστος","€1.000+ τον μήνα","Μικρό μηνιαίο πάγιο"]]},
+ en:{bl:"Business",bizL:"Type your business name for a live preview",bizPh:"e.g. Smile Dental Limassol",simL:"Try it: tap a question",
+  w0:"Hi! 👋 I'm the AI receptionist. How can I help?",w:"Hi! 👋 I'm the AI receptionist for “{b}”. How can I help?",ok:EN4.ok,
+  q:[{q:"Any availability tomorrow?",a:"Yes! Tomorrow I have 10:30 or 17:00 free. Which time suits you?",c:"17:00"},
+   {q:"What are your prices?",a:"Here's our price list 📋 Would you like to book too? Tomorrow I have 10:30 or 17:00.",c:"Tomorrow 17:00"},
+   {q:"Where are you located?",a:"Here's our location on the map 📍 Shall I book you in? Tomorrow I have 10:30 or 17:00.",c:"Yes, 17:00"},
+   {q:"Вы говорите по-русски?",a:"Конечно! 😊 Я отвечаю на греческом, английском, русском и иврите. Завтра есть 10:30 или 17:00. Как вам удобнее?",c:"В 17:00",ok:"Готово ✅ Завтра в 17:00. Пришлю напоминание за день."}],
+  cmp:[["","Traditional receptionist","VoithAI"],["Hours","Office hours, ~40 hours a week","24/7, holidays too"],["Languages","Usually 1–2","4: Greek, English, Russian, Hebrew"],["Simultaneous calls & messages","One at a time","Many at once"],["Leave, sick days","Yes, needs cover","Zero"],["Setup","Job ad, interviews, training: weeks","Within 24 hours"],["Reply time","When they can","Seconds"],["Cost","€1,000+ a month","A small monthly fee"]]},
+ ru:{bl:"Бизнес",bizL:"Введите название вашего бизнеса для живого предпросмотра",bizPh:"напр. Smile Dental Limassol",simL:"Попробуйте: нажмите на вопрос",
+  w0:"Здравствуйте! 👋 Я AI-администратор. Чем могу помочь?",w:"Здравствуйте! 👋 Я AI-администратор «{b}». Чем могу помочь?",ok:"Готово ✅ Завтра в 17:00. Пришлю напоминание за день.",
+  q:[{q:"Есть свободное время завтра?",a:"Да! Завтра свободно 10:30 или 17:00. Какое время вам удобно?",c:"17:00"},
+   {q:"Какие у вас цены?",a:"Отправляю прайс-лист 📋 Хотите сразу записаться? Завтра есть 10:30 или 17:00.",c:"Завтра в 17:00"},
+   {q:"Где вы находитесь?",a:"Отправляю нашу геолокацию на карте 📍 Записать вас? Завтра есть 10:30 или 17:00.",c:"Да, 17:00"},EN4],
+  cmp:[["","Обычный администратор","VoithAI"],["Часы работы","Рабочие часы, ~40 часов в неделю","24/7, и в праздники"],["Языки","Обычно 1–2","4: греческий, английский, русский, иврит"],["Звонки и сообщения одновременно","По одному","Много одновременно"],["Отпуска, больничные","Да, нужна замена","Ноль"],["Запуск","Объявление, собеседования, обучение: недели","За 24 часа"],["Скорость ответа","Когда успеет","Секунды"],["Стоимость","€1 000+ в месяц","Небольшая абонплата"]]},
+ he:{bl:"Business",bizL:"כתבו את שם העסק שלכם לתצוגה חיה",bizPh:"למשל: Smile Dental Limassol",simL:"נסו בעצמכם: לחצו על שאלה",
+  w0:"שלום! 👋 אני מזכירת ה-AI. איך אפשר לעזור?",w:"שלום! 👋 אני מזכירת ה-AI של \"{b}\". איך אפשר לעזור?",ok:"נקבע ✅ מחר ב-17:00. אשלח לכם תזכורת יום לפני.",
+  q:[{q:"יש זמינות מחר?",a:"כן! מחר יש לי 10:30 או 17:00. איזו שעה נוחה לכם?",c:"17:00"},
+   {q:"מה המחירים שלכם?",a:"שולחת לכם את המחירון 📋 רוצים לקבוע גם תור? מחר יש לי 10:30 או 17:00.",c:"מחר ב-17:00"},
+   {q:"איפה אתם נמצאים?",a:"שולחת לכם את המיקום שלנו במפה 📍 לקבוע לכם תור? מחר יש לי 10:30 או 17:00.",c:"כן, 17:00"},EN4],
+  cmp:[["","מזכירה רגילה","VoithAI"],["שעות פעילות","שעות משרד, כ-40 שעות בשבוע","24/7, גם בחגים"],["שפות","בדרך כלל 1–2","4: יוונית, אנגלית, רוסית, עברית"],["שיחות והודעות במקביל","אחת בכל פעם","הרבה במקביל"],["חופשות, מחלות","כן, צריך מחליפה","אפס"],["הקמה","מודעה, ראיונות, הכשרה: שבועות","תוך 24 שעות"],["זמן תגובה","כשמתפנה","שניות"],["עלות","יותר מ-€1,000 בחודש","תשלום חודשי קטן"]]}};
+for(const l in SIM){if(PAGE[l])Object.assign(PAGE[l],{bizL:SIM[l].bizL,simL:SIM[l].simL,cmp:SIM[l].cmp});}
+I.x='<path d="M18 6 6 18M6 6l12 12"/>';
+R.cmp=a=>a.map((r,i)=>'<div class="crow">'+(i?'<div>'+esc(r[0])+'</div><div class="no">'+ico("x")+'<span>'+esc(r[1])+'</span></div><div class="ok">'+ico("check")+'<span>'+esc(r[2])+'</span></div>':r.map(c=>'<div>'+esc(c)+'</div>').join(""))+'</div>').join("");
+const welcome=()=>{const b=biz.trim();return b?SIM[lang].w.replace("{b}",b):SIM[lang].w0;};
+playChat=function(){
+ const box=$("msgs");chatTimer.forEach(clearTimeout);chatTimer=[];box.innerHTML="";
+ $("chatName").textContent=biz.trim()||t("chatName");
+ let msgs=t("chat")||[];
+ if(sim!==null){const s=SIM[lang].q[sim];msgs=[["w",welcome()],["c",s.q],["b",s.a],["c",s.c],["b",s.ok||SIM[lang].ok]];}
+ else if(biz.trim())msgs=[["w",welcome()]].concat(msgs);
+ const reduce=matchMedia("(prefers-reduced-motion: reduce)").matches;let time=0,min=41;
+ const add=m=>{const d=document.createElement("div");d.className="msg "+(m[0]==="c"?"in":"out");if(m[0]==="w")d.dataset.w="1";
+  d.innerHTML='<span dir="auto">'+esc(m[1])+'</span><time>18:'+(min++)+(m[0]==="c"?"":" ✓✓")+'</time>';box.appendChild(d);};
+ if(reduce){msgs.forEach(add);return;}
+ msgs.forEach(m=>{
+  if(m[0]==="b"){chatTimer.push(setTimeout(()=>{const ty=document.createElement("div");ty.className="typing";ty.id="ty";ty.innerHTML="<i></i><i></i><i></i>";box.appendChild(ty);},time));time+=1300;
+   chatTimer.push(setTimeout(()=>{const ty=$("ty");if(ty)ty.remove();add(m);},time));time+=1200;}
+  else{chatTimer.push(setTimeout(()=>add(m),time));time+=m[0]==="w"?700:900;}
+ });
+};
+function simBtns(){$("simq").innerHTML=SIM[lang].q.map((x,i)=>'<button type="button" dir="auto" data-s="'+i+'"'+(i===sim?' class="on"':'')+'>'+esc(x.q)+'</button>').join("");}
+$("simq").onclick=e=>{const b=e.target.closest("[data-s]");if(!b)return;sim=+b.dataset.s;simBtns();setTab("chat");playChat();};
+const bi=$("biz");let bt;
+bi.oninput=()=>{const had=!!biz.trim();biz=bi.value;const has=!!biz.trim();
+ $("chatName").textContent=biz.trim()||t("chatName");
+ const w=document.querySelector("#msgs [data-w] span");if(w)w.textContent=welcome();
+ document.querySelectorAll("a.wa").forEach(a=>a.href=waHref(cur));
+ document.querySelectorAll(".pcard").forEach(c=>{const a=c.querySelector(".cwa");if(a)a.href=waHref(c.dataset.p);});
+ clearTimeout(bt);if(sim===null&&had!==has)bt=setTimeout(playChat,500);};
+
 const baseRender=render;
 render=function(){
- baseRender();qi.placeholder=t("searchPh");tags();cards();roi();setClang(lang==="el"?"el":"en");pick(cur);
+ baseRender();qi.placeholder=t("searchPh");bi.placeholder=SIM[lang].bizPh;simBtns();tags();cards();roi();setClang(lang==="el"?"el":"en");pick(cur);
  document.querySelectorAll("[data-ico]").forEach(e=>e.innerHTML=ico(e.dataset.ico));reveal();
 };
 render();
