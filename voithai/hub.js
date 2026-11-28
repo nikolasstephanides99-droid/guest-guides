@@ -23,7 +23,7 @@ const QT=[
  {el:"Τεχνικοί & Μάστορες",en:"Tradespeople",ru:"Мастера",he:"בעלי מקצוע",ids:["trades"]},
  {el:"Δικηγόροι & Λογιστές",en:"Lawyers & accountants",ru:"Юристы и бухгалтеры",he:"עורכי דין ורו\"ח",ids:["legal"]},
  {el:"Εστίαση & Τουρισμός",en:"Food & tourism",ru:"Рестораны и туризм",he:"מסעדות ותיירות",ids:["food","stay"]},
- {el:"Real Estate",en:"Real estate",ru:"Недвижимость",he:"נדל\"ן",ids:["estate"]},
+ {el:"Ακίνητα",en:"Real estate",ru:"Недвижимость",he:"נדל\"ן",ids:["estate"]},
  {el:"Συνεργεία",en:"Garages",ru:"Автосервисы",he:"מוסכים",ids:["garage"]},
  {el:"Άλλο επάγγελμα",en:"Other profession",ru:"Другая профессия",he:"מקצוע אחר",ids:["other"]}];
 let group=-1;
@@ -47,7 +47,7 @@ function cards(){
   const toks=hay.split(/[^\p{L}\p{N}]+/u).filter(x=>x.length>=3),ws=q.split(/\s+/).filter(w=>w.length>=2);
   const hit=p.id==="other"||(q?ws.some(w=>toks.some(tk=>tk.startsWith(w)||(w.startsWith(tk)&&tk.length>=4))):(group<0||QT[group].ids.includes(p.id)));
   if(hit&&p.id!=="other")shown++;
-  return '<div class="card pcard'+(p.id===cur?" on":"")+(hit?"":" hide")+(p.id==="other"?" custom":"")+'" data-p="'+p.id+'"><div class="tile">'+ico(p.ico)+'</div><h3>'+esc(p[lang].n)+'</h3><p>'+esc(p[lang].d)+'</p><div class="pact"><button class="more" data-p="'+p.id+'">'+esc(t("demoBtn"))+ico("arrow")+'</button><a class="btn cwa" target="_blank" rel="noopener" href="'+waHref(p.id)+'"><span class="wi">'+WAICON+'</span>'+esc(t("cardCta"))+'</a></div></div>';}).join("");
+  return '<div class="card pcard'+(p.id===cur?" on":"")+(hit?"":" hide")+(p.id==="other"?" custom":"")+'" data-p="'+p.id+'"><div class="tile">'+ico(p.ico)+'</div><h3>'+esc(p[lang].n)+'</h3><p>'+esc(p[lang].d)+'</p><div class="pact"><button class="more" data-p="'+p.id+'">'+esc(t("demoBtn"))+ico("arrow")+'</button><a class="btn cwa" target="_blank" rel="noopener" href="'+waHref(p.id)+'" aria-label="'+esc(t("cardCta")+" · "+p[lang].n)+'"><span class="wi">'+WAICON+'</span><span class="wl">'+esc(t("cardCta"))+'</span></a></div></div>';}).join("");
  $("cards").innerHTML=html;$("nomatch").hidden=!(q&&!shown);
  return shown;
 }
