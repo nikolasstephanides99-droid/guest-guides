@@ -7,3 +7,5 @@ Copied as plain Markdown only. No hooks, scripts or evals were installed.
 - coreyhaines31/marketingskills @ 2bf95ed (MIT, (c) 2025 Corey Haines): copywriting, cold-email, cro, offers, social, seo-audit, marketing-ideas.
   Skipped: the other 46 skills, scripts/, tools/.
 - Panniantong/Agent-Reach: not installed (Python CLI that reuses browser cookies/logins to scrape social sites).
+- pbakaus/impeccable @ 89dd7ea (Apache-2.0, LICENSE copied): SKILL.md (added a local-copy note, trimmed commands table to installed ones) + references craft-floor, polish, audit, adapt, clarify, layout, typeset, mode-persuade, routing.
+  Skipped: scripts/ launcher (downloads a binary on first run), SessionStart/PostToolUse/Stop hooks, agents, live/browser extension, the other ~30 references.
