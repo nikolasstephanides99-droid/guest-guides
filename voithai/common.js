@@ -120,7 +120,7 @@ function seo(){
  const url=c.dataset.base+(lang==="el"?"":"?lang="+lang);c.href=url;
  const set=(s,v)=>{const m=q(s);if(m&&v)m.content=v;};
  set('meta[property="og:url"]',url);set('meta[property="og:title"]',t("title"));set('meta[name="twitter:title"]',t("title"));
- if(lang!=="el"){const d=t("sub");set('meta[name=description]',d);set('meta[property="og:description"]',d);set('meta[name="twitter:description"]',d);}
+ if(lang!=="el"){const d=t("desc")||t("sub");set('meta[name=description]',d);set('meta[property="og:description"]',d);set('meta[name="twitter:description"]',d);}
 }
 function render(){
  document.documentElement.lang=lang;document.documentElement.dir=lang==="he"?"rtl":"ltr";document.title=t("title");
