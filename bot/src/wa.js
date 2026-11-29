@@ -2,6 +2,7 @@
 const API = "https://graph.facebook.com/v21.0";
 
 async function send(env, phoneId, payload) {
+  if (env.SIM) { env.SIM.push(payload); return { ok: true }; } // simulation: never reaches WhatsApp
   const r = await fetch(`${API}/${phoneId}/messages`, {
     method: "POST",
     headers: { Authorization: `Bearer ${env.WA_TOKEN}`, "Content-Type": "application/json" },
