@@ -1,0 +1,73 @@
+// WhatsApp Cloud API (Meta). Messages inside the 24h customer window are free.
+const API = "https://graph.facebook.com/v21.0";
+
+async function send(env, phoneId, payload) {
+  const r = await fetch(`${API}/${phoneId}/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.WA_TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ messaging_product: "whatsapp", ...payload }),
+  });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) console.log("WA send failed", r.status, JSON.stringify(body.error || body));
+  return { ok: r.ok, error: body.error };
+}
+
+export const sendText = (env, phoneId, to, text) =>
+  send(env, phoneId, { to, type: "text", text: { body: text.slice(0, 4000) } });
+
+// Up to 3 reply buttons: [{id, title<=20}]
+export const sendButtons = (env, phoneId, to, text, buttons) =>
+  send(env, phoneId, {
+    to, type: "interactive",
+    interactive: {
+      type: "button", body: { text: text.slice(0, 1000) },
+      action: { buttons: buttons.slice(0, 3).map((b) => ({ type: "reply", reply: { id: b.id, title: b.title.slice(0, 20) } })) },
+    },
+  });
+
+// Business-initiated message outside 24h window (paid, needs approved template).
+export const sendTemplate = (env, phoneId, to, name, lang, params) =>
+  send(env, phoneId, {
+    to, type: "template",
+    template: { name, language: { code: lang }, components: [{ type: "body", parameters: params.map((text) => ({ type: "text", text })) }] },
+  });
+
+// Verify X-Hub-Signature-256 with the Meta app secret.
+export async function verifySignature(env, raw, header) {
+  if (!env.WA_APP_SECRET) return true; // allowed only while testing
+  if (!header?.startsWith("sha256=")) return false;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.WA_APP_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(raw)));
+  const hex = [...sig].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return timingSafeEqual(hex, header.slice(7));
+}
+
+export function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let x = 0;
+  for (let i = 0; i < a.length; i++) x |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return x === 0;
+}
+
+// Flatten a webhook payload into simple incoming messages.
+export function parseWebhook(body) {
+  const out = [];
+  for (const e of body.entry || []) {
+    for (const c of e.changes || []) {
+      const v = c.value || {};
+      const phoneId = v.metadata?.phone_number_id;
+      const names = Object.fromEntries((v.contacts || []).map((x) => [x.wa_id, x.profile?.name]));
+      for (const m of v.messages || []) {
+        let text = "", button = null;
+        if (m.type === "text") text = m.text.body;
+        else if (m.type === "interactive") {
+          const r = m.interactive.button_reply || m.interactive.list_reply;
+          button = r?.id; text = r?.title || "";
+        } else if (m.type === "button") { button = m.button.payload; text = m.button.text; }
+        else text = `[${m.type}]`;
+        out.push({ phoneId, from: m.from, waId: m.id, text, button, profileName: names[m.from] });
+      }
+    }
+  }
+  return out;
+}
