@@ -4,6 +4,7 @@ import * as db from "./db.js";
 import * as wa from "./wa.js";
 import { onCustomer, onOwner, hourly } from "./brain.js";
 import { business, admin } from "./pages.js";
+import { runSim } from "./sim.js";
 import CLIENTS from "../clients/index.js";
 
 const clientsFor = (env) => CLIENTS.map((c) => ({ ...c, wa_phone_id: c.wa_phone_id || env.WA_PHONE_ID || "" }));
@@ -32,6 +33,13 @@ export default {
     if (m) {
       const cfg = clients.find((c) => c.id === m[1]);
       return cfg ? business(req, env, cfg, url) : new Response("Not found", { status: 404 });
+    }
+    if (url.pathname === "/sim") {
+      // Simulated customers (no WhatsApp). /sim?k=ADMIN_KEY&from=0&n=10 or &ids=a,b
+      if (!env.ADMIN_KEY || !wa.timingSafeEqual(url.searchParams.get("k") || "", env.ADMIN_KEY)) return new Response("Not found", { status: 404 });
+      const q = url.searchParams;
+      const r = await runSim(env, clients.find((c) => c.id === (q.get("client") || clients[0].id)), { from: +q.get("from") || 0, n: +q.get("n") || 10, ids: q.get("ids")?.split(",") });
+      return Response.json(r);
     }
     if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return admin(req, env, clients, url);
     if (url.pathname === "/") return new Response("VoithAI bot is running.");

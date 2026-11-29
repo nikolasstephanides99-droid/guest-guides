@@ -84,3 +84,16 @@ export function slotsForPrompt(slots, tz, maxDays = 7, maxPerDay = 12) {
     return `${wd} ${d}: ${t.join(" ")}`;
   }).join("\n") || "(no free slots in the next days)";
 }
+
+// Customer-facing list in their language: "Δευτέρα 1/12: 09:00, 09:30".
+export function slotsForCustomer(slots, tz, lang = "el", maxDays = 3, maxPerDay = 6) {
+  const byDay = new Map();
+  for (const s of slots) {
+    const d = tsToLocal(s, tz).slice(0, 10);
+    if (!byDay.has(d)) { if (byDay.size >= maxDays) break; byDay.set(d, { ts: s, t: [] }); }
+    const x = byDay.get(d);
+    if (x.t.length < maxPerDay) x.t.push(tsToLocal(s, tz).slice(11));
+  }
+  const f = new Intl.DateTimeFormat(LOCALE[lang] || "el-GR", { timeZone: tz, weekday: "long", day: "numeric", month: "numeric" });
+  return [...byDay.values()].map((x) => `${f.format(new Date(x.ts))}: ${x.t.join(", ")}`).join("\n");
+}

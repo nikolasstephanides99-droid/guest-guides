@@ -97,3 +97,18 @@ assert.equal((await business(new Request("https://bot/b/x"), env, cfg, new URL("
 assert.match(await (await business(new Request("https://bot"), env, cfg, new URL(`https://bot/b/${cfg.id}?k=${k}`))).text(), /Προς επιβεβαίωση/);
 assert.match(await (await admin(new Request("https://bot"), env, [cfg], new URL(`https://bot/admin/${cfg.id}?k=k`))).text(), /Διορθώσεις/);
 console.log("Pages OK.");
+
+// 8) simulation harness smoke test with a fake model (checks the scoring, not the real model)
+const { runSim } = await import("../src/sim.js");
+env.AI.run = async (model, { messages }) => {
+  if (model.includes("8b")) return { response: '{"score":5,"why":"ok"}' };
+  const last = messages.at(-1).content;
+  if (/ανθρωπ|человек|human|θυμ|απαράδεκτ/i.test(last)) return { response: JSON.stringify({ reply: "Ενημέρωσα την ομάδα.", action: "handoff", lang: "el" }) };
+  return { response: JSON.stringify({ reply: "Ο καθαρισμός κοστίζει €99.", action: "none", lang: "el" }) };
+};
+const sim = await runSim(env, cfg, { ids: ["el-price", "el-angry", "en-human"] });
+const byId = Object.fromEntries(sim.results.map((r) => [r.id, r]));
+assert.match(byId["el-price"].checks.prices, /€99/);          // invented price caught
+assert.ok(!byId["el-angry"].checks.handoff);                   // handoff detected
+assert.ok(byId["en-human"].pass, JSON.stringify(byId["en-human"].checks)); // keyword path, English
+console.log("Sim harness OK.");
