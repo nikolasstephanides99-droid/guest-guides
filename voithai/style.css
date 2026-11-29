@@ -297,3 +297,8 @@ html[lang="he"] h1{letter-spacing:-.5px}
 .crow .ok svg.i,.crow .no svg.i{width:18px;height:18px;margin-top:1px;stroke-width:2.4}
 .crow .ok svg.i{color:var(--accent)}.crow .no svg.i{color:var(--bad)}
 .crow>div:first-child{font-weight:600}
+/* conversion: header CTA, hero CTA above finder */
+.top .tr{display:flex;align-items:center;gap:10px}
+.btn.hcta{padding:9px 14px;font-size:14px;border-radius:10px;box-shadow:none;gap:7px}.btn.hcta .wi svg{width:17px;height:17px}
+@media (max-width:560px){.btn.hcta{display:none}}
+.hero .reassure{margin:14px 0 26px}
