@@ -1,0 +1,57 @@
+{
+  "id": "dental-sample",
+  "profession": "dental clinic",
+  "name": { "el": "Οδοντιατρείο Παράδειγμα", "en": "Sample Dental Clinic", "ru": "Стоматология «Пример»" },
+  "address": "Οδός Αγίου Ανδρέα 100, Λεμεσός (sample)",
+  "timezone": "Asia/Nicosia",
+  "wa_phone_id": "",
+  "owner_phone": "",
+  "gcal_id": "",
+  "confirm_mode": "owner",
+  "slot_minutes": 30,
+  "min_notice_hours": 3,
+  "booking_days": 14,
+  "hours": {
+    "mon": ["09:00-13:00", "16:00-19:00"],
+    "tue": ["09:00-13:00", "16:00-19:00"],
+    "wed": ["09:00-13:00"],
+    "thu": ["09:00-13:00", "16:00-19:00"],
+    "fri": ["09:00-13:00", "16:00-19:00"],
+    "sat": [],
+    "sun": []
+  },
+  "hours_text": "Mon, Tue, Thu, Fri 09:00-13:00 and 16:00-19:00; Wed 09:00-13:00; closed Sat-Sun.",
+  "closed_dates": ["2026-12-24", "2026-12-25", "2026-12-26", "2026-12-31", "2027-01-01", "2027-01-06"],
+  "services": [
+    { "id": "checkup", "name": { "el": "Εξέταση / Έλεγχος", "en": "Check-up", "ru": "Осмотр" }, "minutes": 30, "price": "€40" },
+    { "id": "cleaning", "name": { "el": "Καθαρισμός", "en": "Cleaning", "ru": "Чистка зубов" }, "minutes": 60, "price": "€60" },
+    { "id": "filling", "name": { "el": "Σφράγισμα", "en": "Filling", "ru": "Пломба" }, "minutes": 60, "price": "from €70" },
+    { "id": "whitening", "name": { "el": "Λεύκανση", "en": "Whitening", "ru": "Отбеливание" }, "minutes": 90, "price": "€250" },
+    { "id": "pain", "name": { "el": "Πόνος / Επείγον", "en": "Pain / urgent", "ru": "Боль / срочно" }, "minutes": 30, "price": "€40" }
+  ],
+  "info": "Parking in the street. Payment: cash or card. Languages spoken by the dentist: Greek, English. Children welcome from age 3. GESY (ΓεΣΥ) is NOT accepted, private patients only.",
+  "faq": [
+    { "q": "Do you accept GESY?", "a": "No, the clinic works privately only." },
+    { "q": "Can I pay by card?", "a": "Yes, cash or card." },
+    { "q": "I have strong pain / swelling", "a": "Offer the earliest free slot as service 'pain'. If there is heavy bleeding, high fever or swelling affecting breathing, tell them to call 112 or go to the emergency department now, then handoff." },
+    { "q": "How long does a cleaning take?", "a": "About 60 minutes." }
+  ],
+  "forbidden": [
+    "diagnosis or treatment advice",
+    "medicines or doses",
+    "discounts or prices not listed above",
+    "comments about other clinics",
+    "asking for or recording health details beyond a few words"
+  ],
+  "ai_disclosure": {
+    "el": "Γεια σας! Είμαι ο ψηφιακός βοηθός (AI) του ιατρείου. Μπορώ να σας κλείσω ραντεβού και να απαντήσω σε ερωτήσεις. Για άνθρωπο, γράψτε «άνθρωπος».",
+    "en": "Hello! I am the clinic's AI assistant. I can book an appointment and answer questions. For a person, type \"human\".",
+    "ru": "Здравствуйте! Я AI-ассистент клиники. Могу записать Вас на приём и ответить на вопросы. Чтобы связаться с сотрудником, напишите «человек»."
+  },
+  "handoff_text": {
+    "el": "Ενημέρωσα το ιατρείο. Κάποιος θα σας απαντήσει σύντομα.",
+    "en": "I have informed the clinic. Someone will reply to you shortly.",
+    "ru": "Я передал(а) Ваш вопрос в клинику. Сотрудник скоро ответит."
+  },
+  "reminder_template": ""
+}

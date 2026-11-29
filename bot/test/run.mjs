@@ -1,0 +1,99 @@
+// Offline test: fake D1 (node:sqlite), fake WhatsApp + AI. Run: npm test
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import * as brain from "../src/brain.js";
+import * as db from "../src/db.js";
+import { freeSlots, localToTs, tsToLocal } from "../src/slots.js";
+import { parseWebhook } from "../src/wa.js";
+import { parseJSON } from "../src/ai.js";
+
+const sqlite = new DatabaseSync(":memory:");
+const stmt = (sql, args = []) => ({
+  bind: (...a) => stmt(sql, a),
+  run: async () => ({ meta: { changes: Number(sqlite.prepare(sql).run(...args).changes) } }),
+  all: async () => ({ results: sqlite.prepare(sql).all(...args) }),
+  first: async () => sqlite.prepare(sql).get(...args) ?? null,
+});
+const DB = { prepare: (sql) => stmt(sql), batch: async (list) => Promise.all(list.map((s) => s.run())) };
+
+const sent = [];
+globalThis.fetch = async (url, opt) => { sent.push(JSON.parse(opt.body)); return new Response('{"messages":[{"id":"x"}]}'); };
+let nextAI = null;
+const env = { DB, ADMIN_KEY: "k", WA_TOKEN: "t", AI_MODEL: "m", AI: { run: async () => ({ response: nextAI }) } };
+const cfg = { ...JSON.parse(readFileSync(new URL("../clients/dental-sample.json", import.meta.url))), wa_phone_id: "PID", owner_phone: "35799000000" };
+const tz = cfg.timezone;
+
+// slots: DST-safe conversion, opening hours respected
+assert.equal(tsToLocal(localToTs("2026-12-02T10:00", tz), tz), "2026-12-02T10:00");
+assert.equal(tsToLocal(localToTs("2026-07-02T10:00", tz), tz), "2026-07-02T10:00");
+const mon = localToTs("2026-11-30T08:00", tz);
+const s = freeSlots(cfg, [], mon);
+assert.equal(tsToLocal(s[0], tz), "2026-11-30T11:00"); // 3h notice
+assert.ok(!s.some((x) => tsToLocal(x, tz).startsWith("2026-12-05"))); // Saturday closed
+assert.ok(!s.some((x) => tsToLocal(x, tz).startsWith("2026-12-25"))); // closed date
+assert.ok(s.every((x) => { const t = tsToLocal(x, tz).slice(11); return (t >= "09:00" && t < "13:00") || (t >= "16:00" && t < "19:00"); }));
+assert.deepEqual(parseJSON('Sure:\n```json\n{"reply":"hi","action":"none"}\n```').reply, "hi");
+assert.equal(parseJSON("plain text").reply, "plain text");
+
+await db.init(DB);
+const wh = (from, text, id, button) => parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "PID" }, messages: [button
+  ? { from, id, type: "interactive", interactive: { button_reply: { id: button, title: "ok" } } }
+  : { from, id, type: "text", text: { body: text } }] } }] }] })[0];
+
+// 1) first message gets AI disclosure
+nextAI = JSON.stringify({ reply: "Τι υπηρεσία θέλετε;", action: "none", lang: "el" });
+await brain.onCustomer(env, cfg, wh("35799111111", "Γεια, θέλω ραντεβού", "w1"), "https://bot");
+assert.match(sent.at(-1).text.body, /ψηφιακός βοηθός \(AI\)/);
+
+// duplicate webhook ignored
+const n = sent.length;
+await brain.onCustomer(env, cfg, wh("35799111111", "Γεια, θέλω ραντεβού", "w1"), "https://bot");
+assert.equal(sent.length, n);
+
+// 2) booking a free slot -> pending + owner gets buttons
+const slot = tsToLocal((await brain.availability(env, cfg, 60))[0], tz);
+nextAI = JSON.stringify({ reply: "Στέλνω το αίτημα.", action: "book", slot, service: "cleaning", name: "Μαρία Π.", reason: "καθαρισμός", lang: "el" });
+await brain.onCustomer(env, cfg, wh("35799111111", "Ναι, " + slot, "w2"), "https://bot");
+const owner = sent.find((m) => m.to === cfg.owner_phone && m.type === "interactive");
+assert.ok(owner, "owner notified");
+const bid = owner.interactive.action.buttons[0].reply.id.split(":")[1];
+assert.equal((await db.getBooking(DB, bid)).status, "pending");
+assert.match(sent.at(-1).text.body, /επιβεβαιώσουμε/);
+
+// same slot now taken -> bot lists other times instead
+nextAI = JSON.stringify({ reply: "ok", action: "book", slot, service: "cleaning", name: "Νίκος", lang: "el" });
+await brain.onCustomer(env, cfg, wh("35799222222", "θέλω " + slot, "w3"), "https://bot");
+assert.match(sent.at(-1).text.body, /δεν είναι πλέον ελεύθερη/);
+
+// 3) owner taps confirm -> customer told
+await brain.onOwner(env, cfg, wh(cfg.owner_phone, "", "w4", "ok:" + bid), "https://bot");
+assert.equal((await db.getBooking(DB, bid)).status, "confirmed");
+assert.ok(sent.some((m) => m.to === "35799111111" && /επιβεβαιώθηκε/.test(m.text?.body || "")));
+
+// 4) handoff pauses the bot
+nextAI = JSON.stringify({ reply: "", action: "handoff", lang: "ru" });
+await brain.onCustomer(env, cfg, wh("35799333333", "Хочу поговорить с человеком", "w5"), "https://bot");
+const before = sent.length;
+nextAI = JSON.stringify({ reply: "should not send", action: "none" });
+await brain.onCustomer(env, cfg, wh("35799333333", "алло?", "w6"), "https://bot");
+assert.equal(sent.length, before, "paused");
+
+// 5) cancel by customer
+nextAI = JSON.stringify({ reply: "Ακυρώθηκε.", action: "cancel", booking_id: bid, lang: "el" });
+await brain.onCustomer(env, cfg, wh("35799111111", "ακύρωση", "w7"), "https://bot");
+assert.equal((await db.getBooking(DB, bid)).status, "cancelled");
+
+// 6) retention purge
+sqlite.exec("UPDATE messages SET ts = 0");
+await db.purge(DB, 30);
+assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM messages").get().n, 0);
+console.log("All tests passed.");
+
+// 7) pages render and need the key
+const { business, admin } = await import("../src/pages.js");
+const k = await brain.bizKey(env, cfg.id);
+assert.equal((await business(new Request("https://bot/b/x"), env, cfg, new URL("https://bot/b/x?k=bad"))).status, 404);
+assert.match(await (await business(new Request("https://bot"), env, cfg, new URL(`https://bot/b/${cfg.id}?k=${k}`))).text(), /Προς επιβεβαίωση/);
+assert.match(await (await admin(new Request("https://bot"), env, [cfg], new URL(`https://bot/admin/${cfg.id}?k=k`))).text(), /Διορθώσεις/);
+console.log("Pages OK.");

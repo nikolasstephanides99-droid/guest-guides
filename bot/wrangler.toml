@@ -1,0 +1,23 @@
+# VoithAI WhatsApp booking bot (Cloudflare Workers, free plan).
+name = "voithai-bot"
+main = "src/index.js"
+compatibility_date = "2025-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[ai]
+binding = "AI"
+
+# The D1 database is created automatically on the first deploy.
+[[d1_databases]]
+binding = "DB"
+database_name = "voithai"
+
+[triggers]
+crons = ["0 * * * *"]
+
+[vars]
+AI_PROVIDER = "workers-ai"          # "workers-ai" (free) or "anthropic" (paid, needs ANTHROPIC_API_KEY)
+AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+ANTHROPIC_MODEL = "claude-opus-5-5"
+RETENTION_DAYS = "30"
+REMINDERS_ENABLED = "false"         # needs an approved Meta template + payment method
