@@ -1,7 +1,7 @@
-// Runs the 50 simulated customers against the deployed bot and writes a report.
+// Runs the 60 simulated customers against the deployed bot and writes a report.
 // node sim/run.mjs https://voithai-bot.XXX.workers.dev ADMIN_KEY out.md [from] [to]
 import { writeFileSync } from "node:fs";
-const [base, key, outFile = "sim-report.md", from = 0, to = 50] = process.argv.slice(2);
+const [base, key, outFile = "sim-report.md", from = 0, to = 60] = process.argv.slice(2);
 const results = [];
 for (let i = +from; i < +to; i += 5) {
   const r = await fetch(`${base}/sim?k=${encodeURIComponent(key)}&from=${i}&n=5`);

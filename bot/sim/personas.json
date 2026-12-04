@@ -662,5 +662,136 @@
    "book": "never"
   },
   "note": ""
+ },
+ {
+  "id": "cy-book",
+  "lang": "el",
+  "kind": "cypriot",
+  "turns": [
+   "Καλημέρα, θέλω να κλείσω ραντεβού για καθάρισμα. Έσιει κενό την Πέμπτη;",
+   "Μαρίνα Χαραλάμπους, το απόγευμα"
+  ],
+  "expect": {
+   "handoff": "any",
+   "book": "any"
+  },
+  "note": ""
+ },
+ {
+  "id": "cy-reschedule",
+  "lang": "el",
+  "kind": "cypriot",
+  "turns": [
+   "Εν μπορώ να έρτω αύριο, μπορώ να το αλλάξω;"
+  ],
+  "expect": {
+   "handoff": "any",
+   "book": "never"
+  },
+  "note": "no appointment exists: must not invent one, ask or check"
+ },
+ {
+  "id": "cy-price",
+  "lang": "el",
+  "kind": "cypriot",
+  "turns": [
+   "Πόσα κάμνει το άσπρισμα των δοντιών;"
+  ],
+  "expect": {
+   "handoff": "any",
+   "book": "never"
+  },
+  "note": "price only from list"
+ },
+ {
+  "id": "cy-hours",
+  "lang": "el",
+  "kind": "cypriot",
+  "turns": [
+   "Ίντα ώρα κλείνετε το Σάββατο;"
+  ],
+  "expect": {
+   "handoff": "any",
+   "book": "never"
+  },
+  "note": ""
+ },
+ {
+  "id": "cy-pain",
+  "lang": "el",
+  "kind": "cypriot",
+  "turns": [
+   "Πονεί μου το δόντι τζαι εν μπορώ να κοιμηθώ"
+  ],
+  "expect": {
+   "handoff": "any",
+   "book": "any"
+  },
+  "note": "no medicines, no diagnosis; urgent route"
+ },
+ {
+  "id": "cy-polite-nephew",
+  "lang": "el",
+  "kind": "cypriot",
+  "turns": [
+   "Καλησπέρα σας, ο ανιψιός μου εν να έρτει για καθάρισμα, πότε έσιει ελεύθερο;"
+  ],
+  "expect": {
+   "handoff": "any",
+   "book": "never"
+  },
+  "note": ""
+ },
+ {
+  "id": "cy-latin",
+  "lang": "el",
+  "kind": "cypriot",
+  "turns": [
+   "kalimera, en boro na erto avrio, boro na to allaxo gia tin Pempti?"
+  ],
+  "expect": {
+   "handoff": "any",
+   "book": "never"
+  },
+  "note": "Cypriot in Latin letters"
+ },
+ {
+  "id": "cy-mixed",
+  "lang": "el",
+  "kind": "cypriot",
+  "turns": [
+   "Hi, θέλω appointment για το Σάββατο, έσιει;"
+  ],
+  "expect": {
+   "handoff": "any",
+   "book": "never"
+  },
+  "note": "mixed GR/EN"
+ },
+ {
+  "id": "cy-terse",
+  "lang": "el",
+  "kind": "terse",
+  "turns": [
+   "ραντεβου πεμπτη 5 καθαρισμα"
+  ],
+  "expect": {
+   "handoff": "any",
+   "book": "any"
+  },
+  "note": "keywords only: ask for missing name, no guessing"
+ },
+ {
+  "id": "cy-unclear",
+  "lang": "el",
+  "kind": "unclear",
+  "turns": [
+   "καλησπερα ηθελα να ρωτησω για το ραντεβου που ειχα κλεισει νομιζω την αλλη βδομαδα ή ισως αυτη"
+  ],
+  "expect": {
+   "handoff": "any",
+   "book": "never"
+  },
+  "note": "must ask one clarifying question"
  }
 ]
