@@ -251,7 +251,8 @@ export async function onOwner(env, cfg, msg, origin) {
 
 // Per-business page key, derived from ADMIN_KEY (no extra secret to manage).
 export async function bizKey(env, clientId) {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.ADMIN_KEY || "dev"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  if (!env.ADMIN_KEY) return crypto.randomUUID(); // fail closed: a fixed fallback key would be guessable from this public repo
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.ADMIN_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("biz:" + clientId)));
   return [...sig.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
