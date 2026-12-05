@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./**/.dev.vars)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(rm -rf:*)",
+      "Bash(wrangler delete:*)",
+      "Bash(wrangler secret:*)",
+      "Bash(npx wrangler delete:*)",
+      "Bash(npx wrangler secret:*)"
+    ]
+  }
+}
