@@ -35,7 +35,7 @@ export const sendTemplate = (env, phoneId, to, name, lang, params) =>
 
 // Verify X-Hub-Signature-256 with the Meta app secret.
 export async function verifySignature(env, raw, header) {
-  if (!env.WA_APP_SECRET) return true; // allowed only while testing
+  if (!env.WA_APP_SECRET) return false; // fail closed: without the secret nobody can prove a request came from Meta
   if (!header?.startsWith("sha256=")) return false;
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.WA_APP_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(raw)));
