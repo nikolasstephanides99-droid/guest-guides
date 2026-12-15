@@ -106,7 +106,7 @@ a.card:hover{border-color:var(--accent)}
 .card .more{margin-top:auto;padding-top:16px;font-weight:700;font-size:14.5px;color:var(--accent);display:flex;align-items:center;gap:6px}
 .card .more svg.i{width:16px;height:16px}
 .tag{position:absolute;top:22px;right:20px;font-size:12px;font-weight:700;padding:3px 9px;border-radius:99px;background:var(--soft);color:var(--accent)}
-.tag.soon{background:var(--soft2);color:var(--faint);border:1px solid var(--line)}
+.tag.soon{background:var(--soft2);color:var(--muted);border:1px solid var(--line)}
 
 /* steps */
 .steps{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;counter-reset:s;list-style:none;padding:0;margin:0}
@@ -122,7 +122,7 @@ a.card:hover{border-color:var(--accent)}
 .crow>div{padding:14px 18px;font-size:15px}
 .crow>div:nth-child(2){color:var(--muted)}
 .crow>div:nth-child(3){background:color-mix(in srgb,var(--accent) 7%,transparent);font-weight:600}
-.crow:first-child>div:nth-child(3){color:var(--accent)}
+.crow:first-child>div:nth-child(3){color:var(--accent2)}
 @media (max-width:560px){.crow{grid-template-columns:repeat(2,minmax(0,1fr))}.crow>div{padding:10px 12px 12px;font-size:14px}.crow>div:first-child{grid-column:1/-1;padding:12px 12px 0}.crow:first-child>div:first-child{display:none}.crow:first-child>div{padding-top:12px}.crow .ok,.crow .no{gap:5px}.crow .ok svg.i,.crow .no svg.i{width:15px;height:15px}}
 .note{margin-top:16px;font-size:15px;color:var(--muted);display:flex;gap:10px;align-items:flex-start}.note svg.i{color:var(--accent);margin-top:2px}
 
