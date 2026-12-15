@@ -134,6 +134,8 @@ const BASE=((document.currentScript||{}).src||"").replace(/common\.js.*$/,"");
  if(!document.body.hasAttribute("data-nogdpr"))document.querySelector("footer").insertAdjacentHTML("beforebegin",'<section id="gdpr" class="alt"><div class="wrap"><div class="eyebrow" data-t="gdprE"></div><h2 data-t="gdprT"></h2><p class="lead" data-t="gdprL"></p><div class="grid" data-r="gdpr"></div><p class="note"><span data-ico="shield"></span><a style="color:var(--accent);font-weight:600" data-href="'+BASE+'privacy/" href="'+BASE+'privacy/" data-t="gdprLink"></a></p></div></section>');
  let nav=ft.querySelector("nav");if(!nav){nav=document.createElement("nav");ft.firstElementChild.after(nav);}
  nav.insertAdjacentHTML("beforeend",'<a data-href="'+BASE+'privacy/" href="'+BASE+'privacy/" data-t="fPriv"></a><a data-href="'+BASE+'privacy/" data-hash="#dpa" href="'+BASE+'privacy/#dpa" data-t="fDpa"></a>');})();
+(function(){if(document.querySelector("main"))return;const hd=document.querySelector("header.top"),ft=document.querySelector("footer");if(!hd||!ft)return;
+ const m=document.createElement("main");m.id="main";let n=hd.nextSibling;while(n&&n!==ft){const x=n.nextSibling;m.appendChild(n);n=x;}ft.before(m);const fab=document.querySelector(".fab");if(fab)m.appendChild(fab);})();
 function render(){
  document.documentElement.lang=lang;document.documentElement.dir=lang==="he"?"rtl":"ltr";document.title=t("title");
  seo();
@@ -146,7 +148,7 @@ function render(){
  document.querySelectorAll("a.wa").forEach(a=>{a.href=href;a.target="_blank";a.rel="noopener";});
  document.querySelectorAll("a[data-href]").forEach(a=>a.href=a.dataset.href+"?lang="+lang+(a.dataset.hash||""));
  document.querySelectorAll(".btn.wa .wi,.fab").forEach(e=>{if(!e.querySelector("svg"))e.insertAdjacentHTML("afterbegin",WAICON);});
- playChat();reveal();
+ playChat();reveal();document.body.classList.add("ready");
 }
 document.querySelectorAll(".langs button").forEach(b=>b.onclick=()=>{lang=b.dataset.l;try{localStorage.setItem("vlang",lang);history.replaceState(null,"","?lang="+lang)}catch(e){}render();});
 const topbar=document.querySelector(".top");addEventListener("scroll",()=>topbar&&topbar.classList.toggle("scrolled",scrollY>8),{passive:true});
