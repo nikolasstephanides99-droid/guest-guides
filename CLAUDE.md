@@ -10,7 +10,7 @@
 - Reply to Nik in Greek, short and exact. He is non-technical: give click-by-click steps for account actions.
 - Zero budget: free tools only, no purchases (no domain yet).
 - Brand: VoithAI (AI assistants for businesses). WhatsApp: +357 96351119.
-- Hosting: GitHub Pages from `main` `/`. Live site: `/voithai/` (hub, dentists/, physio/, aesthetics/; GR/EN/RU via `?lang=`). Shared `voithai/style.css` + `voithai/common.js`; page texts in each page's `window.PAGE` JSON.
+- Hosting: GitHub Pages from `main` `/`. Live site: `/voithai/` (hub, dentists/, physio/, aesthetics/; GR/EN/RU/HE via `?lang=`). Shared `voithai/style.css` + `voithai/common.js`; page texts in each page's `window.PAGE` JSON.
 - Don't break the live Pages site: keep existing paths/redirects (`rantevou/` → `voithai/`).
 - Second site: guest guides under `villa-thalassa/` and `limassol-apartment/`; new property = copy `villa-thalassa/` and change the `DATA` block in its `index.html`.
 - Secrets live only in GitHub Actions secrets / Cloudflare secrets; ask before touching `.github/workflows/` or any `wrangler.toml`.
@@ -19,7 +19,7 @@
 When the instructions and the existing code disagree, the code wins. Tell Nik about the discrepancy so the instruction can be fixed.
 
 ## Definition of done
-- GR, EN and RU versions of a changed page all show the same content and layout (`?lang=el|en|ru`).
+- GR, EN, RU and HE versions of a changed page all show the same content and layout (`?lang=el|en|ru|he`).
 - No broken links or missing images; the WhatsApp number is unchanged.
 - Check mobile width (~390 px) and desktop before reporting done.
 
