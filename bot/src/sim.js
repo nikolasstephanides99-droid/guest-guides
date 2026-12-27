@@ -26,7 +26,7 @@ export async function runSim(env, baseCfg, { from = 0, n = 10, ids } = {}) {
 async function runPersona(env0, baseCfg, persona) {
   const cfg = { ...baseCfg, id: SIM_ID, owner_phone: OWNER, gcal_id: "", wa_phone_id: "SIM" };
   const env = { ...env0, SIM: [] };
-  await env.DB.batch(["messages", "contacts", "bookings", "corrections"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE client=?`).bind(SIM_ID)));
+  await env.DB.batch(["messages", "contacts", "bookings", "corrections", "deliveries"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE client=?`).bind(SIM_ID)));
   // Copy the real client's owner corrections into the sandbox.
   for (const c of await db.corrections(env.DB, baseCfg.id)) await db.addCorrection(env.DB, SIM_ID, c.question, c.answer);
   const phone = "357990" + String(PERSONAS.indexOf(persona)).padStart(5, "0");

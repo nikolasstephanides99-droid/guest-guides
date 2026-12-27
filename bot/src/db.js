@@ -1,20 +1,26 @@
 // D1 storage. GDPR: we keep only name, phone, slot and a short reason in bookings.
 // Raw chat text lives in `messages` and is deleted after RETENTION_DAYS.
 
-const SCHEMA = [
+export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, client TEXT, phone TEXT, role TEXT, text TEXT, wa_id TEXT UNIQUE, ts INTEGER)`,
   `CREATE INDEX IF NOT EXISTS messages_cp ON messages (client, phone, ts)`,
   `CREATE TABLE IF NOT EXISTS contacts (client TEXT, phone TEXT, name TEXT, lang TEXT, paused INTEGER DEFAULT 0, last_in INTEGER, PRIMARY KEY (client, phone))`,
   `CREATE TABLE IF NOT EXISTS bookings (id TEXT PRIMARY KEY, client TEXT, phone TEXT, name TEXT, service TEXT, reason TEXT, start INTEGER, end INTEGER, status TEXT, gcal_id TEXT, created INTEGER, reminded INTEGER DEFAULT 0)`,
   `CREATE INDEX IF NOT EXISTS bookings_cs ON bookings (client, start)`,
   `CREATE TABLE IF NOT EXISTS corrections (id INTEGER PRIMARY KEY AUTOINCREMENT, client TEXT, question TEXT, answer TEXT, ts INTEGER)`,
+  // Every outbound WhatsApp send attempt and its real outcome (accepted / failed / sent / delivered / read).
+  `CREATE TABLE IF NOT EXISTS deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, client TEXT, phone TEXT, kind TEXT, ref TEXT, wa_id TEXT, status TEXT, error TEXT, ts INTEGER)`,
+  `CREATE INDEX IF NOT EXISTS deliveries_wa ON deliveries (wa_id)`,
+  `CREATE INDEX IF NOT EXISTS deliveries_cr ON deliveries (client, ref)`,
+  // Fixed-window counters for rate limiting.
+  `CREATE TABLE IF NOT EXISTS rate (k TEXT, w INTEGER, n INTEGER NOT NULL DEFAULT 0, ts INTEGER, PRIMARY KEY (k, w))`,
 ];
 
-let ready = false;
+const ready = new WeakSet(); // per database object (a module-wide flag would skip a second database)
 export async function init(db) {
-  if (ready) return;
+  if (ready.has(db)) return;
   await db.batch(SCHEMA.map((s) => db.prepare(s)));
-  ready = true;
+  ready.add(db);
 }
 
 const now = () => Date.now();
@@ -50,11 +56,82 @@ export async function upsertContact(db, client, phone, fields) {
   return n;
 }
 
+// Atomic: one statement inserts the booking only if no pending/confirmed booking of this client overlaps it.
+// Returns false when the slot is already taken (two customers racing for the same time: exactly one wins).
 export async function addBooking(db, b) {
-  await db
-    .prepare(`INSERT INTO bookings (id, client, phone, name, service, reason, start, end, status, gcal_id, created) VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
-    .bind(b.id, b.client, b.phone, b.name, b.service, b.reason, b.start, b.end, b.status, b.gcal_id || null, now())
+  const r = await db
+    .prepare(`INSERT INTO bookings (id, client, phone, name, service, reason, start, end, status, gcal_id, created)
+      SELECT ?,?,?,?,?,?,?,?,?,?,?
+      WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE client=? AND status IN ('pending','confirmed') AND start<? AND end>?)`)
+    .bind(b.id, b.client, b.phone, b.name, b.service, b.reason, b.start, b.end, b.status, b.gcal_id || null, now(), b.client, b.end, b.start)
     .run();
+  return r.meta.changes > 0;
+}
+
+// Atomic status change: only succeeds if the booking is currently in one of the `from` states.
+export async function moveBooking(db, id, from, to, fields = {}) {
+  const keys = Object.keys(fields);
+  const r = await db
+    .prepare(`UPDATE bookings SET status=?${keys.map((k) => `, ${k}=?`).join("")} WHERE id=? AND status IN (${from.map(() => "?").join(",")})`)
+    .bind(to, ...keys.map((k) => fields[k]), id, ...from)
+    .run();
+  return r.meta.changes > 0;
+}
+
+// Confirmed future bookings that never reached the Google Calendar (created recently), for the hourly retry.
+export async function unsyncedBookings(db, client, limit = 20) {
+  const { results } = await db
+    .prepare(`SELECT * FROM bookings WHERE client=? AND status='confirmed' AND gcal_id IS NULL AND start>? AND created>? ORDER BY start LIMIT ?`)
+    .bind(client, now(), now() - 7 * 864e5, limit)
+    .all();
+  return results;
+}
+
+// ---------- delivery log ----------
+export async function logDelivery(db, d) {
+  await db
+    .prepare(`INSERT INTO deliveries (client, phone, kind, ref, wa_id, status, error, ts) VALUES (?,?,?,?,?,?,?,?)`)
+    .bind(d.client, d.phone, d.kind, d.ref || null, d.wa_id || null, d.status, d.error || null, now())
+    .run();
+}
+
+const RANK = { accepted: 1, sent: 2, delivered: 3, read: 4 };
+// Meta status webhooks can arrive out of order: never downgrade, and "failed" always wins over "sent".
+export async function setDeliveryStatus(db, waId, status, error = null) {
+  const row = await db.prepare(`SELECT id, status FROM deliveries WHERE wa_id=?`).bind(waId).first();
+  if (!row) return false;
+  if (status !== "failed" && (RANK[status] || 0) <= (RANK[row.status] || 0)) return false;
+  await db.prepare(`UPDATE deliveries SET status=?, error=COALESCE(?, error) WHERE id=?`).bind(status, error, row.id).run();
+  return true;
+}
+
+// Failed sends the business must know about (last 7 days): which booking, which kind, to whom.
+export async function failedDeliveries(db, client, kindLike) {
+  const { results } = await db
+    .prepare(`SELECT d.kind, d.ref, d.phone, d.error, d.ts, b.name, b.start, b.status AS bstatus FROM deliveries d LEFT JOIN bookings b ON b.id=d.ref
+      WHERE d.client=? AND d.status='failed' AND d.kind LIKE ? AND d.ts>? ORDER BY d.ts DESC LIMIT 50`)
+    .bind(client, kindLike, now() - 7 * 864e5)
+    .all();
+  return results;
+}
+
+export async function failedDeliveriesFor(db, client, phone) {
+  const { results } = await db
+    .prepare(`SELECT kind, ref, error, ts FROM deliveries WHERE client=? AND phone=? AND status='failed' ORDER BY ts DESC LIMIT 20`)
+    .bind(client, phone)
+    .all();
+  return results;
+}
+
+// ---------- rate limiting (fixed window; one atomic upsert per hit) ----------
+export async function hit(db, key, windowMs, limit, nowTs = now()) {
+  const w = Math.floor(nowTs / windowMs);
+  const { results } = await db
+    .prepare(`INSERT INTO rate (k, w, n, ts) VALUES (?,?,1,?) ON CONFLICT(k, w) DO UPDATE SET n=n+1, ts=excluded.ts RETURNING n`)
+    .bind(`${key}|${windowMs}`, w, nowTs)
+    .all();
+  const n = results[0]?.n ?? 1;
+  return { n, allowed: n <= limit, first: n === limit + 1 };
 }
 
 export async function getBooking(db, id) {
@@ -103,8 +180,8 @@ export async function addCorrection(db, client, question, answer) {
   await db.prepare(`INSERT INTO corrections (client, question, answer, ts) VALUES (?,?,?,?)`).bind(client, question.slice(0, 300), answer.slice(0, 600), now()).run();
 }
 
-export async function deleteCorrection(db, id) {
-  await db.prepare(`DELETE FROM corrections WHERE id=?`).bind(id).run();
+export async function deleteCorrection(db, client, id) {
+  await db.prepare(`DELETE FROM corrections WHERE id=? AND client=?`).bind(id, client).run();
 }
 
 export async function conversations(db, client) {
@@ -122,6 +199,8 @@ export async function purge(db, retentionDays) {
     db.prepare(`DELETE FROM messages WHERE ts<?`).bind(cut),
     db.prepare(`DELETE FROM bookings WHERE end<?`).bind(cut),
     db.prepare(`DELETE FROM contacts WHERE last_in<? AND phone NOT IN (SELECT phone FROM bookings)`).bind(cut),
+    db.prepare(`DELETE FROM deliveries WHERE ts<?`).bind(cut),
+    db.prepare(`DELETE FROM rate WHERE ts<?`).bind(now() - 2 * 864e5),
   ]);
 }
 

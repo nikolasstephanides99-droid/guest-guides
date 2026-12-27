@@ -2,6 +2,7 @@
 import * as db from "./db.js";
 import * as wa from "./wa.js";
 import * as gcal from "./gcal.js";
+import * as auth from "./auth.js";
 import { complete } from "./ai.js";
 import { freeSlots, slotsForPrompt, slotsForCustomer, localToTs, tsToLocal, human } from "./slots.js";
 
@@ -12,7 +13,15 @@ const T = {
   cancelled: { el: "Το ραντεβού σας ακυρώθηκε:", en: "Your appointment was cancelled:", ru: "Ваша запись отменена:" },
   taken: { el: "Αυτή η ώρα δεν είναι πλέον ελεύθερη. Ελεύθερες ώρες:", en: "That time is no longer free. Free times:", ru: "Это время уже занято. Свободное время:" },
   error: { el: "Συγγνώμη, υπάρχει τεχνικό πρόβλημα. Θα σας απαντήσει σύντομα κάποιος από την επιχείρηση.", en: "Sorry, there is a technical problem. Someone from the business will reply shortly.", ru: "Извините, техническая проблема. Сотрудник скоро вам ответит." },
+  nobooking: { el: "Δεν βρήκα το ραντεβού που αναφέρετε. Θα σας απαντήσει κάποιος από την επιχείρηση.", en: "I could not find that appointment. Someone from the business will reply to you.", ru: "Я не нашёл эту запись. Сотрудник вам ответит." },
+  slow: { el: "Λάβαμε πολλά μηνύματα σε λίγη ώρα. Παρακαλώ δοκιμάστε ξανά σε λίγα λεπτά.", en: "We received many messages in a short time. Please try again in a few minutes.", ru: "Мы получили слишком много сообщений. Пожалуйста, попробуйте снова через несколько минут." },
+  media: {
+    el: "Είμαι ο ψηφιακός βοηθός (AI) και δεν μπορώ ακόμη να ακούσω φωνητικά ή να δω εικόνες και αρχεία. Παρακαλώ στείλτε το μήνυμά σας γραπτά.",
+    en: "I am the AI assistant and I cannot yet listen to voice messages or view images and files. Please send your message as text.",
+    ru: "Я AI-ассистент и пока не могу слушать голосовые сообщения и смотреть изображения и файлы. Пожалуйста, напишите текстом.",
+  },
 };
+const RATE_10M = 15, RATE_DAY = 150; // messages per phone number: per 10 minutes / per day
 
 export const detectLang = (s) => (/[Ͱ-Ͽἀ-῿]/.test(s) ? "el" : /[Ѐ-ӿ]/.test(s) ? "ru" : "en");
 const pick = (obj, lang) => (typeof obj === "string" ? obj : obj?.[lang] || obj?.el || obj?.en || "");
@@ -23,17 +32,35 @@ const PAUSE_MS = 12 * 3600e3; // bot stays quiet this long after a human takes o
 export async function onCustomer(env, cfg, msg, origin) {
   const { DB } = env;
   const phone = msg.from;
-  const fresh = await db.logMessage(DB, cfg.id, phone, "user", msg.text, msg.waId);
+  // Unsupported media is logged as a "system" row: it is deduplicated like any message but never shown to the AI.
+  const fresh = await db.logMessage(DB, cfg.id, phone, msg.unsupported ? "system" : "user", msg.unsupported ? `[${msg.unsupported}: not supported]` : msg.text, msg.waId);
   if (!fresh) return; // duplicate webhook
   const before = await db.getContact(DB, cfg.id, phone);
-  const lang = detectLang(msg.text) === "en" && before?.lang ? before.lang : detectLang(msg.text);
-  const contact = await db.upsertContact(DB, cfg.id, phone, { lang, last_in: Date.now(), name: before?.name || undefined });
+  const lang = msg.unsupported ? before?.lang || "el" : detectLang(msg.text) === "en" && before?.lang ? before.lang : detectLang(msg.text);
+  const contact = await db.upsertContact(DB, cfg.id, phone, { lang: msg.unsupported ? before?.lang : lang, last_in: Date.now(), name: before?.name || undefined });
   if (contact.paused && Date.now() - contact.paused < PAUSE_MS) return; // a human is handling it
 
   const say = async (text) => {
-    await wa.sendText(env, cfg.wa_phone_id || msg.phoneId, phone, text);
-    await db.logMessage(DB, cfg.id, phone, "bot", text);
+    const r = await deliver(env, cfg, { to: phone, kind: "reply", text });
+    await db.logMessage(DB, cfg.id, phone, r.ok ? "bot" : "system", r.ok ? text : `NOT SENT: ${text}`, r.ok ? r.id : null);
+    return r;
   };
+
+  // Abuse protection per phone number (not for the simulator). The "slow down" notice is sent once per window; after that: silence, no AI cost.
+  if (!env.SIM) {
+    const short = await db.hit(DB, `rl:${cfg.id}:${phone}`, 10 * 60e3, RATE_10M);
+    const day = short.allowed ? await db.hit(DB, `rl:${cfg.id}:${phone}`, 864e5, RATE_DAY) : short;
+    if (!short.allowed || !day.allowed) {
+      if (short.first || day.first) await say(pick(T.slow, lang));
+      return;
+    }
+  }
+
+  if (msg.unsupported) {
+    const all = before?.lang ? pick(T.media, before.lang) : `${T.media.el}\n\n${T.media.en}\n\n${T.media.ru}`;
+    await say(all);
+    return;
+  }
 
   // The disclosure promises that typing "human" works: never leave that to the model.
   if (HUMAN.test(msg.text)) {
@@ -60,16 +87,21 @@ export async function onCustomer(env, cfg, msg, origin) {
   const L = ["el", "en", "ru"].includes(out.lang) ? out.lang : lang;
   if (L !== contact.lang) await db.upsertContact(DB, cfg.id, phone, { lang: L });
   let reply = String(out.reply || "").trim();
+  const modelSaidNothing = !reply;
   if (!before) reply = `${pick(cfg.ai_disclosure, L)}\n\n${reply}`.trim(); // first contact: always disclose AI
+  const action = ["book", "reschedule", "cancel", "handoff"].includes(out.action) ? out.action : "none"; // unknown actions from the model are ignored
 
-  if (out.action === "book") {
+  try {
+  if (action === "book") {
     const r = await requestBooking(env, cfg, phone, out, L, contact, origin);
     if (!r.ok) reply = `${pick(T.taken, L)}\n${slotsForCustomer(r.slots || slots, cfg.timezone, L)}`;
     else if (r.pending) reply = `${reply ? reply + "\n\n" : ""}${pick(T.pending, L)}`;
-  } else if (out.action === "reschedule" && out.booking_id) {
+  } else if (action === "reschedule" && out.booking_id) {
     const old = await db.getBooking(DB, out.booking_id);
-    if (!old || old.phone !== phone || old.client !== cfg.id) reply = reply || pick(T.error, L);
-    else {
+    if (!old || old.phone !== phone || old.client !== cfg.id || !["pending", "confirmed"].includes(old.status)) {
+      reply = pick(T.nobooking, L); // never let the model claim a move that did not happen
+      await handoff(env, cfg, phone, msg.text, origin);
+    } else {
       // Book the new slot first; the old one is cancelled only if that worked.
       const r = await requestBooking(env, cfg, phone, { ...out, service: out.service || old.service, name: out.name || old.name, reason: out.reason || old.reason }, L, contact, origin);
       if (!r.ok) reply = `${pick(T.taken, L)}\n${slotsForCustomer(r.slots || slots, cfg.timezone, L)}`;
@@ -78,12 +110,28 @@ export async function onCustomer(env, cfg, msg, origin) {
         if (r.pending) reply = `${reply ? reply + "\n\n" : ""}${pick(T.pending, L)}`;
       }
     }
-  } else if (out.action === "cancel" && out.booking_id) {
+  } else if (action === "cancel" && out.booking_id) {
     const b = await db.getBooking(DB, out.booking_id);
     if (b && b.phone === phone && b.client === cfg.id) await cancel(env, cfg, b, "customer");
-  } else if (out.action === "handoff") {
+    else {
+      reply = pick(T.nobooking, L); // invalid / foreign booking id: do not confirm a cancellation that did not happen
+      await handoff(env, cfg, phone, msg.text, origin);
+    }
+  } else if (action === "handoff") {
     if (!reply) reply = pick(cfg.handoff_text, L);
     await handoff(env, cfg, phone, msg.text, origin);
+  }
+  } catch (e) {
+    // Never leave the customer in silence: tell them plainly and call a human.
+    console.log("action error", e.stack || e);
+    await say(pick(T.error, L));
+    await handoff(env, cfg, phone, msg.text, origin).catch((e2) => console.log("handoff error", e2.message));
+    return;
+  }
+  if (modelSaidNothing && action === "none") { // the model returned nothing useful
+    await say(pick(T.error, L));
+    await handoff(env, cfg, phone, msg.text, origin);
+    return;
   }
   if (reply) await say(reply);
 }
@@ -91,6 +139,7 @@ export async function onCustomer(env, cfg, msg, origin) {
 function toChat(rows) {
   const out = [];
   for (const r of rows) {
+    if (r.role === "system") continue; // delivery failures and unsupported media are not conversation
     const role = r.role === "user" ? "user" : "assistant";
     const last = out[out.length - 1];
     if (last && last.role === role) last.content += "\n" + r.text;
@@ -157,6 +206,18 @@ OUTPUT: only one JSON object, nothing else:
 {"reply":"message to the customer","action":"none|book|cancel|reschedule|handoff","slot":"YYYY-MM-DDTHH:MM","service":"service id","name":"customer full name","reason":"max 3 words","booking_id":"","lang":"el|en|ru"}`;
 }
 
+// ---------- sending with an honest delivery record ----------
+// Every outbound WhatsApp message is logged with its real outcome. r.ok only means "accepted by Meta";
+// the final sent/delivered/read/failed arrives later as a status webhook (see index.js -> db.setDeliveryStatus).
+// Free-form messages work only inside 24 h of the recipient's last message; outside it Meta rejects them
+// (error 131047) and only an approved template could be sent. Templates are NOT set up: such sends FAIL and are recorded as failed.
+export async function deliver(env, cfg, { to, kind, ref, text, buttons }) {
+  const r = buttons ? await wa.sendButtons(env, cfg.wa_phone_id, to, text, buttons) : await wa.sendText(env, cfg.wa_phone_id, to, text);
+  await db.logDelivery(env.DB, { client: cfg.id, phone: to, kind, ref, wa_id: r.id, status: r.ok ? "accepted" : "failed", error: r.ok ? null : r.windowClosed ? "window_closed_24h" : String(r.code ?? r.status ?? "error") })
+    .catch((e) => console.log("delivery log error", e.message));
+  return r;
+}
+
 // ---------- booking actions ----------
 async function requestBooking(env, cfg, phone, out, lang, contact, origin) {
   const service = cfg.services.find((s) => s.id === out.service) || cfg.services[0];
@@ -170,44 +231,61 @@ async function requestBooking(env, cfg, phone, out, lang, contact, origin) {
     reason: String(out.reason || "").split(/\s+/).slice(0, 5).join(" ").slice(0, 60), start, end: start + service.minutes * 60e3,
     status: cfg.confirm_mode === "owner" ? "pending" : "confirmed",
   };
-  if (b.status === "confirmed" && gcal.enabled(env, cfg)) b.gcal_id = await gcal.createEvent(env, cfg, b, eventTitle(cfg, b));
-  await db.addBooking(env.DB, b);
+  // The database decides who gets the slot: one atomic insert that fails if anything overlaps.
+  if (!(await db.addBooking(env.DB, b))) return { ok: false, slots: await availability(env, cfg, service.minutes).catch(() => slots) };
+  let calendar = true;
+  if (b.status === "confirmed") calendar = await syncEvent(env, cfg, b);
   const when = human(b.start, cfg.timezone, "el");
+  const warn = calendar ? "" : "\n⚠️ Δεν γράφτηκε στο Google Calendar. Θα ξαναδοκιμάσει αυτόματα. Αν δεν εμφανιστεί, προσθέστε το χειροκίνητα.";
   if (b.status === "pending") {
     await notifyOwner(env, cfg, `🗓 Νέο αίτημα ραντεβού\n${name} (+${phone})\n${pick(service.name, "el")}\n${when}${b.reason ? `\nΛόγος: ${b.reason}` : ""}`,
-      [{ id: `ok:${b.id}`, title: "✅ Επιβεβαίωση" }, { id: `no:${b.id}`, title: "❌ Απόρριψη" }], origin);
+      [{ id: `ok:${b.id}`, title: "✅ Επιβεβαίωση" }, { id: `no:${b.id}`, title: "❌ Απόρριψη" }], origin, b.id);
   } else {
-    await notifyOwner(env, cfg, `✅ Νέο ραντεβού: ${name} (+${phone}), ${pick(service.name, "el")}, ${when}`, null, origin);
+    await notifyOwner(env, cfg, `✅ Νέο ραντεβού: ${name} (+${phone}), ${pick(service.name, "el")}, ${when}${warn}`, null, origin, b.id);
   }
-  return { ok: true, pending: b.status === "pending", booking: b };
+  return { ok: true, pending: b.status === "pending", booking: b, calendar };
 }
 
 const eventTitle = (cfg, b) => `${b.name || "+" + b.phone} – ${pick(cfg.services.find((s) => s.id === b.service)?.name, "el")}`;
 
+// Writes the booking to Google Calendar. Never throws: on failure the booking stays valid in our database
+// (it still blocks the slot) and the hourly job retries; the event id is deterministic so a retry cannot duplicate it.
+async function syncEvent(env, cfg, b) {
+  if (!gcal.enabled(env, cfg)) return true;
+  try {
+    const id = await gcal.createEvent(env, cfg, b, eventTitle(cfg, b));
+    await db.setBooking(env.DB, b.id, { gcal_id: id });
+    b.gcal_id = id;
+    return true;
+  } catch (e) {
+    console.log("calendar sync failed", b.id, e.message);
+    return false;
+  }
+}
+
+// confirm / reject / cancel return { done, notified }: done = the status changed now; notified = the customer's
+// WhatsApp message was accepted by Meta. (done:false = someone else already handled it.)
 export async function confirm(env, cfg, b) {
-  if (b.status !== "pending") return false;
-  let gcalId = null;
-  if (gcal.enabled(env, cfg)) gcalId = await gcal.createEvent(env, cfg, b, eventTitle(cfg, b));
-  await db.setBooking(env.DB, b.id, { status: "confirmed", gcal_id: gcalId });
-  await tellCustomer(env, cfg, b, "confirmed");
-  return true;
+  if (!(await db.moveBooking(env.DB, b.id, ["pending"], "confirmed"))) return { done: false };
+  const calendar = await syncEvent(env, cfg, b);
+  const notified = await tellCustomer(env, cfg, b, "confirmed");
+  return { done: true, notified, calendar };
 }
 
 export async function reject(env, cfg, b) {
-  if (b.status !== "pending") return false;
-  await db.setBooking(env.DB, b.id, { status: "rejected" });
-  await tellCustomer(env, cfg, b, "rejected");
-  return true;
+  if (!(await db.moveBooking(env.DB, b.id, ["pending"], "rejected"))) return { done: false };
+  return { done: true, notified: await tellCustomer(env, cfg, b, "rejected") };
 }
 
 export async function cancel(env, cfg, b, by) {
-  if (!["pending", "confirmed"].includes(b.status)) return false;
-  if (b.gcal_id && gcal.enabled(env, cfg)) await gcal.deleteEvent(env, cfg, b.gcal_id).catch((e) => console.log(e.message));
-  await db.setBooking(env.DB, b.id, { status: "cancelled" });
-  if (by === "silent") return true;
-  if (by === "customer") await notifyOwner(env, cfg, `❌ Ακύρωση από πελάτη: ${b.name} (+${b.phone}), ${human(b.start, cfg.timezone, "el")}`);
-  else await tellCustomer(env, cfg, b, "cancelled");
-  return true;
+  if (!(await db.moveBooking(env.DB, b.id, ["pending", "confirmed"], "cancelled"))) return { done: false };
+  if (b.gcal_id && gcal.enabled(env, cfg)) await gcal.deleteEvent(env, cfg, b.gcal_id).catch((e) => console.log("calendar delete failed", e.message));
+  if (by === "silent") return { done: true, notified: true };
+  if (by === "customer") {
+    await notifyOwner(env, cfg, `❌ Ακύρωση από πελάτη: ${b.name} (+${b.phone}), ${human(b.start, cfg.timezone, "el")}`, null, null, b.id);
+    return { done: true, notified: true };
+  }
+  return { done: true, notified: await tellCustomer(env, cfg, b, "cancelled") };
 }
 
 async function tellCustomer(env, cfg, b, kind) {
@@ -215,16 +293,19 @@ async function tellCustomer(env, cfg, b, kind) {
   const lang = c?.lang || "el";
   const svc = pick(cfg.services.find((s) => s.id === b.service)?.name, lang);
   const text = kind === "rejected" ? pick(T.rejected, lang) : `${pick(T[kind], lang)}\n${svc}, ${human(b.start, cfg.timezone, lang)}\n${pick(cfg.name, lang)}, ${cfg.address}`;
-  // Free only inside 24h of the customer's last message; otherwise Meta rejects it (needs a paid template).
-  const r = await wa.sendText(env, cfg.wa_phone_id, b.phone, text);
-  await db.logMessage(env.DB, cfg.id, b.phone, r.ok ? "bot" : "system", r.ok ? text : `NOT DELIVERED (24h window closed): ${text}`);
+  const r = await deliver(env, cfg, { to: b.phone, kind: `booking_${kind}`, ref: b.id, text });
+  await db.logMessage(env.DB, cfg.id, b.phone, r.ok ? "bot" : "system", r.ok ? text : `NOT SENT (${r.windowClosed ? "24h window closed" : "error"}): ${text}`, r.ok ? r.id : null);
+  return r.ok;
 }
 
-async function notifyOwner(env, cfg, text, buttons, origin) {
-  if (!cfg.owner_phone) return;
-  const link = origin ? `\n${origin}/b/${cfg.id}?k=${await bizKey(env, cfg.id)}` : "";
-  const r = buttons ? await wa.sendButtons(env, cfg.wa_phone_id, cfg.owner_phone, text + link, buttons) : await wa.sendText(env, cfg.wa_phone_id, cfg.owner_phone, text + link);
-  if (!r.ok) console.log("Owner not reachable on WhatsApp (24h window). They must use the business page.");
+// Owner alert. If WhatsApp refuses it (typically: the owner has not written to the bot in 24 h) the failure is
+// recorded and the booking page shows it, so nothing is silently lost. The link carries no credential.
+async function notifyOwner(env, cfg, text, buttons, origin, ref) {
+  if (!cfg.owner_phone) return false;
+  const link = origin ? `\n${auth.bizUrl(origin, cfg.id)}` : "";
+  const r = await deliver(env, cfg, { to: cfg.owner_phone, kind: "owner_notify", ref, text: text + link, buttons });
+  if (!r.ok) console.log("Owner not reachable on WhatsApp", r.windowClosed ? "(24h window)" : r.code, "- recorded; visible on the business page");
+  return r.ok;
 }
 
 async function handoff(env, cfg, phone, lastText, origin) {
@@ -234,32 +315,30 @@ async function handoff(env, cfg, phone, lastText, origin) {
 
 // ---------- messages from the business owner ----------
 export async function onOwner(env, cfg, msg, origin) {
-  const [act, id] = String(msg.button || "").split(":");
+  const [act, id = ""] = String(msg.button || "").split(":");
   if (act === "ok" || act === "no") {
     const b = await db.getBooking(env.DB, id);
-    const done = b && b.client === cfg.id && (act === "ok" ? await confirm(env, cfg, b) : await reject(env, cfg, b));
-    await wa.sendText(env, cfg.wa_phone_id, msg.from, done ? (act === "ok" ? "✅ Επιβεβαιώθηκε, ο πελάτης ενημερώθηκε." : "Απορρίφθηκε, ο πελάτης ενημερώθηκε.") : "Το ραντεβού έχει ήδη διεκπεραιωθεί.");
+    const res = b && b.client === cfg.id ? await (act === "ok" ? confirm(env, cfg, b) : reject(env, cfg, b)) : { done: false };
+    const what = act === "ok" ? "✅ Επιβεβαιώθηκε" : "Απορρίφθηκε";
+    const text = !res.done ? "Το ραντεβού έχει ήδη διεκπεραιωθεί."
+      : res.notified ? `${what}, ο πελάτης ενημερώθηκε.`
+      : `${what}, αλλά ο πελάτης ΔΕΝ ενημερώθηκε (πέρασαν 24 ώρες από το τελευταίο του μήνυμα). Ενημερώστε τον εσείς: https://wa.me/${b.phone}`;
+    await deliver(env, cfg, { to: msg.from, kind: "owner_reply", ref: id, text });
     return;
   }
-  // "link"/"σελίδα": send the business page link (also reopens the free 24h window).
+  // "link"/"σελίδα": a fresh 15-minute login link (also reopens the free 24h window).
   if (/^\s*(link|λινκ|σελίδα|σελιδα|ραντεβού|ραντεβου)\s*$/i.test(msg.text)) {
-    await wa.sendText(env, cfg.wa_phone_id, msg.from, `Τα ραντεβού σας: ${origin}/b/${cfg.id}?k=${await bizKey(env, cfg.id)}`);
+    const url = await auth.bizLoginUrl(env, origin, cfg.id);
+    await deliver(env, cfg, { to: msg.from, kind: "owner_reply", text: url ? `Τα ραντεβού σας (το link ισχύει 15 λεπτά, μετά μένετε συνδεδεμένοι 8 ώρες):\n${url}` : "Η σελίδα δεν είναι διαθέσιμη αυτή τη στιγμή." });
     return;
   }
   return onCustomer(env, cfg, msg, origin); // anything else: the owner can test the bot like a customer
 }
 
-// Per-business page key, derived from ADMIN_KEY (no extra secret to manage).
-export async function bizKey(env, clientId) {
-  if (!env.ADMIN_KEY) return crypto.randomUUID(); // fail closed: a fixed fallback key would be guessable from this public repo
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.ADMIN_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("biz:" + clientId)));
-  return [...sig.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 // ---------- hourly job ----------
 export async function hourly(env, clients) {
   await db.purge(env.DB, Number(env.RETENTION_DAYS || 30));
+  await retryCalendar(env, clients);
   if (env.REMINDERS_ENABLED !== "true") return;
   const from = Date.now() + 20 * 3600e3, to = Date.now() + 28 * 3600e3;
   for (const b of await db.dueReminders(env.DB, from, to)) {
@@ -268,6 +347,15 @@ export async function hourly(env, clients) {
     const c = await db.getContact(env.DB, cfg.id, b.phone);
     const lang = c?.lang || "el";
     const r = await wa.sendTemplate(env, cfg.wa_phone_id, b.phone, cfg.reminder_template, lang, [b.name || "", human(b.start, cfg.timezone, lang)]);
+    await db.logDelivery(env.DB, { client: cfg.id, phone: b.phone, kind: "reminder", ref: b.id, wa_id: r.id, status: r.ok ? "accepted" : "failed", error: r.ok ? null : String(r.code ?? r.status ?? "error") });
     if (r.ok) await db.setBooking(env.DB, b.id, { reminded: 1 });
+  }
+}
+
+// Confirmed bookings that never reached the calendar are retried; duplicate events are impossible (deterministic id).
+export async function retryCalendar(env, clients) {
+  for (const cfg of clients) {
+    if (!gcal.enabled(env, cfg)) continue;
+    for (const b of await db.unsyncedBookings(env.DB, cfg.id)) await syncEvent(env, cfg, b);
   }
 }

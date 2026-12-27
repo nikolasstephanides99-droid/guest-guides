@@ -1,10 +1,11 @@
 // Runs the 60 simulated customers against the deployed bot and writes a report.
-// node sim/run.mjs https://voithai-bot.XXX.workers.dev ADMIN_KEY out.md [from] [to]
+// node sim/run.mjs https://voithai-bot.XXX.workers.dev SIM_KEY out.md [from] [to]
+// SIM_KEY is the Worker secret of the same name (the /sim endpoint is off while it is unset). The key travels in a header, never in the URL.
 import { writeFileSync } from "node:fs";
 const [base, key, outFile = "sim-report.md", from = 0, to = 60] = process.argv.slice(2);
 const results = [];
 for (let i = +from; i < +to; i += 5) {
-  const r = await fetch(`${base}/sim?k=${encodeURIComponent(key)}&from=${i}&n=5`);
+  const r = await fetch(`${base}/sim?from=${i}&n=5`, { method: "POST", headers: { Authorization: `Bearer ${key}` } });
   if (!r.ok) { console.error("HTTP", r.status, await r.text()); break; }
   const j = await r.json();
   results.push(...j.results);
