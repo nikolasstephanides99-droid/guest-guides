@@ -1,16 +1,25 @@
 // WhatsApp Cloud API (Meta). Messages inside the 24h customer window are free.
 const API = "https://graph.facebook.com/v21.0";
 
+// ok = Meta ACCEPTED the message (it may still fail later: see parseStatuses). id = WhatsApp message id.
+// Meta error 131047 = "more than 24 hours since the customer last wrote": a free-form message cannot be sent.
 async function send(env, phoneId, payload) {
-  if (env.SIM) { env.SIM.push(payload); return { ok: true }; } // simulation: never reaches WhatsApp
-  const r = await fetch(`${API}/${phoneId}/messages`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${env.WA_TOKEN}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ messaging_product: "whatsapp", ...payload }),
-  });
-  const body = await r.json().catch(() => ({}));
+  if (env.SIM) { env.SIM.push(payload); return { ok: true, id: `sim-${env.SIM.length}` }; } // simulation: never reaches WhatsApp
+  let r, body = {};
+  try {
+    r = await fetch(`${API}/${phoneId}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.WA_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ messaging_product: "whatsapp", ...payload }),
+    });
+    body = await r.json().catch(() => ({}));
+  } catch (e) {
+    console.log("WA send network error", e.message);
+    return { ok: false, id: null, status: 0, code: "network", error: { message: "network error" } };
+  }
   if (!r.ok) console.log("WA send failed", r.status, JSON.stringify(body.error || body));
-  return { ok: r.ok, error: body.error };
+  const code = body.error?.code;
+  return { ok: r.ok, id: body.messages?.[0]?.id || null, status: r.status, code, windowClosed: code === 131047, error: body.error };
 }
 
 export const sendText = (env, phoneId, to, text) =>
@@ -59,16 +68,27 @@ export function parseWebhook(body) {
       const phoneId = v.metadata?.phone_number_id;
       const names = Object.fromEntries((v.contacts || []).map((x) => [x.wa_id, x.profile?.name]));
       for (const m of v.messages || []) {
-        let text = "", button = null;
-        if (m.type === "text") text = m.text.body;
+        let text = "", button = null, unsupported = null, ignore = false;
+        if (m.type === "text") text = m.text?.body ?? "";
         else if (m.type === "interactive") {
-          const r = m.interactive.button_reply || m.interactive.list_reply;
+          const r = m.interactive?.button_reply || m.interactive?.list_reply;
           button = r?.id; text = r?.title || "";
-        } else if (m.type === "button") { button = m.button.payload; text = m.button.text; }
-        else text = `[${m.type}]`;
-        out.push({ phoneId, from: m.from, waId: m.id, text, button, profileName: names[m.from] });
+        } else if (m.type === "button") { button = m.button?.payload; text = m.button?.text || ""; }
+        else if (m.type === "reaction") ignore = true; // an emoji reaction needs no reply
+        else unsupported = String(m.type || "unknown"); // audio, voice, image, video, document, sticker, location, contacts, unsupported...
+        if (!ignore && !unsupported && !String(text).trim() && !button) unsupported = "empty";
+        out.push({ phoneId, from: m.from, waId: m.id, text, button, unsupported, ignore, profileName: names[m.from] });
       }
     }
   }
+  return out;
+}
+
+// Delivery receipts: [{id, status: sent|delivered|read|failed, code}] for messages we sent earlier.
+export function parseStatuses(body) {
+  const out = [];
+  for (const e of body.entry || [])
+    for (const c of e.changes || [])
+      for (const st of c.value?.statuses || []) out.push({ id: st.id, status: st.status, code: st.errors?.[0]?.code ?? null });
   return out;
 }

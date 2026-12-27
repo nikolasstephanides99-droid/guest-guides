@@ -18,7 +18,8 @@ const stmt = (sql, args = []) => ({
 const DB = { prepare: (sql) => stmt(sql), batch: async (list) => Promise.all(list.map((s) => s.run())) };
 
 const sent = [];
-globalThis.fetch = async (url, opt) => { sent.push(JSON.parse(opt.body)); return new Response('{"messages":[{"id":"x"}]}'); };
+let waCount = 0;
+globalThis.fetch = async (url, opt) => { sent.push(JSON.parse(opt.body)); return new Response(`{"messages":[{"id":"wamid.${++waCount}"}]}`); };
 let nextAI = null;
 const env = { DB, ADMIN_KEY: "k", WA_TOKEN: "t", AI_MODEL: "m", AI: { run: async () => ({ response: nextAI }) } };
 const cfg = { ...JSON.parse(readFileSync(new URL("../clients/dental-sample.json", import.meta.url))), wa_phone_id: "PID", owner_phone: "35799000000" };
@@ -92,10 +93,14 @@ console.log("All tests passed.");
 
 // 7) pages render and need the key
 const { business, admin } = await import("../src/pages.js");
-const k = await brain.bizKey(env, cfg.id);
-assert.equal((await business(new Request("https://bot/b/x"), env, cfg, new URL("https://bot/b/x?k=bad"))).status, 404);
-assert.match(await (await business(new Request("https://bot"), env, cfg, new URL(`https://bot/b/${cfg.id}?k=${k}`))).text(), /Προς επιβεβαίωση/);
-assert.match(await (await admin(new Request("https://bot"), env, [cfg], new URL(`https://bot/admin/${cfg.id}?k=k`))).text(), /Διορθώσεις/);
+const auth = await import("../src/auth.js");
+const sess = await auth.issue(env, auth.bizScope(cfg.id, "session"), 600);
+const withCookie = (path, c) => new Request("https://bot" + path, { headers: { cookie: `vb_${cfg.id.replace(/\W/g, "_")}=${c}` } });
+assert.equal((await business(new Request(`https://bot/b/${cfg.id}`), env, cfg, new URL(`https://bot/b/${cfg.id}`))).status, 401); // no session
+assert.equal((await business(new Request(`https://bot/b/${cfg.id}?k=${"k"}`), env, cfg, new URL(`https://bot/b/${cfg.id}?k=k`))).status, 401); // old ?k= URLs no longer work
+assert.match(await (await business(withCookie(`/b/${cfg.id}`, sess), env, cfg, new URL(`https://bot/b/${cfg.id}`))).text(), /Προς επιβεβαίωση/);
+const adminSess = await auth.issue(env, auth.ADMIN_SCOPE, 600);
+assert.match(await (await admin(new Request("https://bot", { headers: { cookie: `vadm=${adminSess}` } }), env, [cfg], new URL(`https://bot/admin/${cfg.id}`))).text(), /Διορθώσεις/);
 console.log("Pages OK.");
 
 // 8) simulation harness smoke test with a fake model (checks the scoring, not the real model)

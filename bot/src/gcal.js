@@ -35,29 +35,51 @@ async function call(env, path, method = "GET", body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   if (r.status === 204) return {};
-  const j = await r.json();
-  if (!r.ok) throw new Error(`Calendar ${method} ${path}: ${r.status} ${JSON.stringify(j.error)}`);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(`Calendar ${method} ${path}: ${r.status} ${JSON.stringify(j.error)}`), { status: r.status });
   return j;
 }
 
+// Network errors, 429 and 5xx are worth one more try; other 4xx will not change.
+const transient = (e) => e.status === undefined || e.status === 429 || e.status >= 500;
+async function retryOnce(fn) {
+  try { return await fn(); } catch (e) { if (!transient(e)) throw e; return fn(); }
+}
+
+// Deterministic event id from the booking id (Google allows a-v and 0-9, 5+ chars): a retry can never create a second event.
+export const eventId = (bookingId) => "vb" + String(bookingId).toLowerCase().replace(/[^0-9a-v]/g, "");
+
 // Busy intervals [{start, end}] (UTC ms) from the business calendar.
 export async function busy(env, cfg, from, to) {
-  const j = await call(env, "/freeBusy", "POST", {
+  const j = await retryOnce(() => call(env, "/freeBusy", "POST", {
     timeMin: new Date(from).toISOString(), timeMax: new Date(to).toISOString(), items: [{ id: cfg.gcal_id }],
-  });
+  }));
   return (j.calendars?.[cfg.gcal_id]?.busy || []).map((b) => ({ start: Date.parse(b.start), end: Date.parse(b.end) }));
 }
 
+// Idempotent: the event id is derived from the booking id, so a retry (or the hourly sync) that hits
+// "409 already exists" means the first attempt did succeed. Throws only on a real failure.
 export async function createEvent(env, cfg, b, title) {
-  const j = await call(env, `/calendars/${encodeURIComponent(cfg.gcal_id)}/events`, "POST", {
-    summary: title,
-    description: `Τηλ: +${b.phone}\n${b.reason || ""}\n(VoithAI)`,
-    start: { dateTime: new Date(b.start).toISOString() },
-    end: { dateTime: new Date(b.end).toISOString() },
-  });
-  return j.id;
+  const id = eventId(b.id);
+  try {
+    const j = await retryOnce(() => call(env, `/calendars/${encodeURIComponent(cfg.gcal_id)}/events`, "POST", {
+      id,
+      summary: title,
+      description: `Τηλ: +${b.phone}\n${b.reason || ""}\n(VoithAI)`,
+      start: { dateTime: new Date(b.start).toISOString() },
+      end: { dateTime: new Date(b.end).toISOString() },
+    }));
+    return j.id || id;
+  } catch (e) {
+    if (e.status === 409) return id;
+    throw e;
+  }
 }
 
-export async function deleteEvent(env, cfg, eventId) {
-  await call(env, `/calendars/${encodeURIComponent(cfg.gcal_id)}/events/${encodeURIComponent(eventId)}`, "DELETE");
+export async function deleteEvent(env, cfg, evId) {
+  try {
+    await retryOnce(() => call(env, `/calendars/${encodeURIComponent(cfg.gcal_id)}/events/${encodeURIComponent(evId)}`, "DELETE"));
+  } catch (e) {
+    if (e.status !== 404 && e.status !== 410) throw e; // already gone = done
+  }
 }
