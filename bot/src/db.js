@@ -64,15 +64,16 @@ export async function upsertContact(db, client, phone, fields) {
 // Atomic: one statement inserts the booking only if no pending/confirmed booking of this client overlaps it.
 // Returns false when the slot is already taken (two customers racing for the same time: exactly one wins).
 // excludeId: the customer's own booking that this one replaces; it must not block its own replacement.
-const insertBookingStmt = (db, b, excludeId = null, mustReplace = null) =>
+const insertBookingStmt = (db, b, excludeId = null, mustReplace = null, created = now()) =>
   db
     .prepare(`INSERT INTO bookings (id, client, phone, name, service, reason, start, end, status, gcal_id, created)
       SELECT ?,?,?,?,?,?,?,?,?,?,?
       WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE client=? AND status IN ('pending','confirmed') AND start<? AND end>? AND id IS NOT ?)
       AND (? IS NULL OR (EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND phone=? AND status IN ('pending','confirmed'))
-        AND NOT EXISTS (SELECT 1 FROM replacements WHERE new_id=? AND status='active')))`)
-    .bind(b.id, b.client, b.phone, b.name, b.service, b.reason, b.start, b.end, b.status, b.gcal_id || null, now(), b.client, b.end, b.start, excludeId,
-      mustReplace, mustReplace, b.client, b.phone, mustReplace);
+        AND NOT EXISTS (SELECT 1 FROM replacements WHERE new_id=? AND status='active')
+        AND NOT EXISTS (SELECT 1 FROM bookings WHERE id=?)))`)
+    .bind(b.id, b.client, b.phone, b.name, b.service, b.reason, b.start, b.end, b.status, b.gcal_id || null, created, b.client, b.end, b.start, excludeId,
+      mustReplace, mustReplace, b.client, b.phone, mustReplace, b.id);
 export async function addBooking(db, b, excludeId = null) {
   const r = await insertBookingStmt(db, b, excludeId).run();
   return r.meta.changes > 0;
@@ -103,11 +104,14 @@ export async function requestReplacement(db, b, oldId, ts = now()) {
   let res;
   try {
     res = await db.batch([
-      insertBookingStmt(db, b, oldId, oldId),
+      insertBookingStmt(db, b, oldId, oldId, ts),
+      // The request is created only for the row the FIRST statement just inserted: same id, client, phone, times
+      // and creation timestamp. A pre-existing booking (another business, another customer, or a replayed id)
+      // can never match, even when the first statement inserted nothing.
       db
         .prepare(`INSERT INTO replacements (new_id, old_id, client, phone, status, ts, expires_at)
-          SELECT ?,?,?,?, 'active', ?, ? WHERE EXISTS (SELECT 1 FROM bookings WHERE id=? AND status='pending')`)
-        .bind(b.id, oldId, b.client, b.phone, ts, ts + REPLACEMENT_TTL_MS, b.id),
+          SELECT ?,?,?,?, 'active', ?, ? WHERE EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND phone=? AND status='pending' AND start=? AND end=? AND created=?)`)
+        .bind(b.id, oldId, b.client, b.phone, ts, ts + REPLACEMENT_TTL_MS, b.id, b.client, b.phone, b.start, b.end, ts),
     ]);
   } catch (e) {
     if (/UNIQUE|constraint/i.test(String(e.message))) return { ok: false, reason: "open" };
@@ -122,12 +126,13 @@ export async function requestReplacement(db, b, oldId, ts = now()) {
 // and only while the request is still active (so approve / reject / cancel / expire can never both act).
 // toRepl: 'void' | 'expired'; toBooking: 'rejected' | 'cancelled' | 'expired'. expiredBy: only if expires_at <= it.
 // Returns true when this call ended the request. A failure rolls both statements back: nothing half-done, retry is safe.
-export async function terminateReplacement(db, newId, toRepl, toBooking, { expiredBy = null } = {}) {
+export async function terminateReplacement(db, client, newId, toRepl, toBooking, { expiredBy = null } = {}) {
   const exp = expiredBy == null ? "" : " AND expires_at<=?";
   const ex = expiredBy == null ? [] : [expiredBy];
+  const mine = `EXISTS (SELECT 1 FROM replacements WHERE new_id=? AND client=? AND status='active'${exp})`;
   const res = await db.batch([
-    db.prepare(`UPDATE bookings SET status=? WHERE id=? AND status='pending' AND EXISTS (SELECT 1 FROM replacements WHERE new_id=? AND status='active'${exp})`).bind(toBooking, newId, newId, ...ex),
-    db.prepare(`UPDATE replacements SET status=? WHERE new_id=? AND status='active'${exp} AND EXISTS (SELECT 1 FROM bookings WHERE id=? AND status=?)`).bind(toRepl, newId, ...ex, newId, toBooking),
+    db.prepare(`UPDATE bookings SET status=? WHERE id=? AND client=? AND status='pending' AND phone=(SELECT phone FROM replacements WHERE new_id=? AND client=?) AND ${mine}`).bind(toBooking, newId, client, newId, client, newId, client, ...ex),
+    db.prepare(`UPDATE replacements SET status=? WHERE new_id=? AND client=? AND status='active'${exp} AND EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND status=?)`).bind(toRepl, newId, client, ...ex, newId, client, toBooking),
   ]);
   return res[0].meta.changes === 1 && res[1].meta.changes === 1;
 }
@@ -138,10 +143,10 @@ export async function terminateReplacement(db, newId, toRepl, toBooking, { expir
 // where the original is cancelled but a request is still waiting.
 // Returns { ok } (ok = this call cancelled it) and { cascaded } (a waiting replacement was cancelled with it).
 export async function cancelBooking(db, client, id) {
-  const gone = `EXISTS (SELECT 1 FROM bookings WHERE id=? AND status='cancelled')`;
+  const gone = `EXISTS (SELECT 1 FROM bookings WHERE id=? AND status='cancelled')`; // (ids are globally unique; every statement is also client-scoped)
   const res = await db.batch([
     db.prepare(`UPDATE bookings SET status='cancelled' WHERE id=? AND client=? AND status IN ('pending','confirmed')`).bind(id, client),
-    db.prepare(`UPDATE bookings SET status='cancelled' WHERE client=? AND status='pending' AND id IN (SELECT new_id FROM replacements WHERE old_id=? AND status='active') AND ${gone}`).bind(client, id, id),
+    db.prepare(`UPDATE bookings SET status='cancelled' WHERE client=? AND status='pending' AND id IN (SELECT new_id FROM replacements WHERE old_id=? AND client=? AND status='active') AND phone=(SELECT phone FROM bookings WHERE id=? AND client=?) AND ${gone}`).bind(client, id, client, id, client, id),
     db.prepare(`UPDATE replacements SET status='void' WHERE client=? AND old_id=? AND status='active' AND ${gone}`).bind(client, id, id),
     db.prepare(`UPDATE replacements SET status='void' WHERE client=? AND new_id=? AND status='active' AND ${gone}`).bind(client, id, id),
   ]);
@@ -151,8 +156,13 @@ export async function cancelBooking(db, client, id) {
   return { ok: ch[0] === 1, cascaded: ch[1] === 1, cascadedId };
 }
 
-export async function replacementForNew(db, newId) {
-  return db.prepare(`SELECT * FROM replacements WHERE new_id=?`).bind(newId).first();
+export async function replacementForNew(db, client, newId) {
+  return db.prepare(`SELECT * FROM replacements WHERE client=? AND new_id=?`).bind(client, newId).first();
+}
+
+// A booking looked up for ONE business: another business's booking is never returned.
+export async function getBookingOf(db, client, id) {
+  return db.prepare(`SELECT * FROM bookings WHERE client=? AND id=?`).bind(client, id).first();
 }
 
 export async function activeReplacementForOld(db, client, oldId) {
@@ -174,23 +184,41 @@ export async function staleReplacements(db, ts = now()) {
 // A statement whose condition no longer holds changes nothing, so no partial swap is possible; if any statement
 // raises an error the whole batch is rolled back.
 // Returns { ok:true } or { ok:false, reason: 'expired' | 'original_gone' | 'stale' }.
-export async function finalizeReplacement(db, newId, ts = now()) {
-  const done = `EXISTS (SELECT 1 FROM replacements WHERE new_id=? AND status='done')`;
-  const newPending = `EXISTS (SELECT 1 FROM bookings WHERE id=? AND status='pending')`;
-  const oldActive = `EXISTS (SELECT 1 FROM bookings WHERE id=(SELECT old_id FROM replacements WHERE new_id=?) AND status IN ('pending','confirmed'))`;
+export async function finalizeReplacement(db, client, newId, ts = now()) {
+  // every condition is scoped to ONE business and ONE customer: request, replacement and original must all agree
+  const r = `replacements`;
+  const newOk = `EXISTS (SELECT 1 FROM bookings n WHERE n.id=${r}.new_id AND n.client=${r}.client AND n.phone=${r}.phone AND n.status='pending')`;
+  const oldOk = `EXISTS (SELECT 1 FROM bookings o WHERE o.id=${r}.old_id AND o.client=${r}.client AND o.phone=${r}.phone AND o.status IN ('pending','confirmed'))`;
+  const doneOf = `EXISTS (SELECT 1 FROM replacements x WHERE x.new_id=? AND x.client=? AND x.status='done')`;
+  const newPending = `EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND status='pending')`;
   const res = await db.batch([
-    db.prepare(`UPDATE replacements SET status='done' WHERE new_id=? AND status='active' AND expires_at>? AND ${newPending} AND ${oldActive}`).bind(newId, ts, newId, newId),
-    db.prepare(`UPDATE bookings SET status='cancelled' WHERE id=(SELECT old_id FROM replacements WHERE new_id=?) AND status IN ('pending','confirmed') AND ${done} AND ${newPending}`).bind(newId, newId, newId),
-    db.prepare(`UPDATE bookings SET status='confirmed' WHERE id=? AND status='pending' AND ${done}`).bind(newId, newId),
+    db.prepare(`UPDATE replacements SET status='done' WHERE new_id=? AND client=? AND status='active' AND expires_at>? AND ${newOk} AND ${oldOk}`).bind(newId, client, ts),
+    db.prepare(`UPDATE bookings SET status='cancelled' WHERE client=? AND id=(SELECT old_id FROM replacements WHERE new_id=? AND client=?) AND status IN ('pending','confirmed') AND ${doneOf} AND ${newPending}`).bind(client, newId, client, newId, client, newId, client),
+    db.prepare(`UPDATE bookings SET status='confirmed' WHERE id=? AND client=? AND status='pending' AND ${doneOf}`).bind(newId, client, newId, client),
   ]);
-  const ch = res.map((r) => r.meta.changes);
+  const ch = res.map((x) => x.meta.changes);
   if (ch[0] === 1 && ch[1] === 1 && ch[2] === 1) return { ok: true };
   // Not reachable if the conditions above hold (they are checked inside one transaction); never leave a half state.
   if (ch[0] === 1) throw new Error("replacement swap inconsistent: " + ch.join(","));
-  const rep = await replacementForNew(db, newId);
+  const rep = await replacementForNew(db, client, newId);
   if (rep?.status === "active" && rep.expires_at <= ts) return { ok: false, reason: "expired" };
   if (rep?.status === "active") return { ok: false, reason: "original_gone" };
   return { ok: false, reason: "stale" };
+}
+
+// Owner REJECTS a still-pending ordinary booking AND, in the same transaction, the waiting replacement request
+// of which it is the original (booking + request). Same guarantees as cancelBooking: a request created before the
+// transaction is cascaded, one created after it is refused (the original is no longer active).
+// Returns { ok } (this call rejected it) and { cascaded }.
+export async function rejectBooking(db, client, id) {
+  const gone = `EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND status='rejected')`;
+  const res = await db.batch([
+    db.prepare(`UPDATE bookings SET status='rejected' WHERE id=? AND client=? AND status='pending'`).bind(id, client),
+    db.prepare(`UPDATE bookings SET status='cancelled' WHERE client=? AND status='pending' AND id IN (SELECT new_id FROM replacements WHERE old_id=? AND client=? AND status='active') AND phone=(SELECT phone FROM bookings WHERE id=? AND client=?) AND ${gone}`).bind(client, id, client, id, client, id, client),
+    db.prepare(`UPDATE replacements SET status='void' WHERE client=? AND old_id=? AND status='active' AND ${gone}`).bind(client, id, id, client),
+  ]);
+  const ch = res.map((r) => r.meta.changes);
+  return { ok: ch[0] === 1, cascaded: ch[1] === 1 };
 }
 
 // Cancelled/rejected/expired bookings whose Google Calendar event still has to be deleted (retried hourly).

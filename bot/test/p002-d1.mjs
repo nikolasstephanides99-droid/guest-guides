@@ -68,14 +68,14 @@ test("request + replacement booking are inserted together or not at all (unique 
 
 test("finalize: success is complete, repeating it is a no-op; every failed condition changes nothing", async () => {
   const a = await seed();
-  assert.deepEqual(await db.finalizeReplacement(DB, a.newId), { ok: true });
+  assert.deepEqual(await db.finalizeReplacement(DB, cfg.id, a.newId), { ok: true });
   assert.deepEqual([await st(a.oldId), await st(a.newId), await rs(a.newId)], ["cancelled", "confirmed", "done"]);
-  assert.deepEqual(await db.finalizeReplacement(DB, a.newId), { ok: false, reason: "stale" });
+  assert.deepEqual(await db.finalizeReplacement(DB, cfg.id, a.newId), { ok: false, reason: "stale" });
   const cases = {
-    "expired": async (s, mark) => { await mark(); return db.finalizeReplacement(DB, s.newId, Date.now() + 25 * H); },
-    "original gone": async (s, mark) => { await DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=?").bind(s.oldId).run(); await mark(); return db.finalizeReplacement(DB, s.newId); },
-    "replacement not pending": async (s, mark) => { await DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=?").bind(s.newId).run(); await mark(); return db.finalizeReplacement(DB, s.newId); },
-    "request closed": async (s, mark) => { await DB.prepare("UPDATE replacements SET status='void' WHERE new_id=?").bind(s.newId).run(); await mark(); return db.finalizeReplacement(DB, s.newId); },
+    "expired": async (s, mark) => { await mark(); return db.finalizeReplacement(DB, cfg.id, s.newId, Date.now() + 25 * H); },
+    "original gone": async (s, mark) => { await DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=?").bind(s.oldId).run(); await mark(); return db.finalizeReplacement(DB, cfg.id, s.newId); },
+    "replacement not pending": async (s, mark) => { await DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=?").bind(s.newId).run(); await mark(); return db.finalizeReplacement(DB, cfg.id, s.newId); },
+    "request closed": async (s, mark) => { await DB.prepare("UPDATE replacements SET status='void' WHERE new_id=?").bind(s.newId).run(); await mark(); return db.finalizeReplacement(DB, cfg.id, s.newId); },
   };
   for (const [name, run] of Object.entries(cases)) {
     const s = await seed();
@@ -96,7 +96,7 @@ test("NO CHAINS on real D1: a waiting replacement cannot be rescheduled (A -> B 
   assert.deepEqual(await db.requestReplacement(DB, mk("chain-c", base + 700 * H, "pending"), newId), { ok: false, reason: "nested" });
   assert.equal(await snapshot(), before);
   // after approval the ex-replacement is an ordinary booking again
-  assert.deepEqual(await db.finalizeReplacement(DB, newId), { ok: true });
+  assert.deepEqual(await db.finalizeReplacement(DB, cfg.id, newId), { ok: true });
   assert.deepEqual(await db.requestReplacement(DB, mk("chain-d", base + 710 * H, "pending"), newId), { ok: true });
   void oldId;
 });
@@ -106,8 +106,8 @@ test("terminal transitions are atomic on real D1: an injected failure rolls ever
   const bad = faulty(inject);
   // reject / cancel of the request
   for (const [name, run, expect] of [
-    ["reject", (d, s) => db.terminateReplacement(d, s.newId, "void", "rejected"), ["confirmed", "rejected", "void"]],
-    ["expire", (d, s) => db.terminateReplacement(d, s.newId, "expired", "expired", { expiredBy: Date.now() + 25 * H }), ["confirmed", "expired", "expired"]],
+    ["reject", (d, s) => db.terminateReplacement(d, cfg.id, s.newId, "void", "rejected"), ["confirmed", "rejected", "void"]],
+    ["expire", (d, s) => db.terminateReplacement(d, cfg.id, s.newId, "expired", "expired", { expiredBy: Date.now() + 25 * H }), ["confirmed", "expired", "expired"]],
     ["cancel the request", (d, s) => db.cancelBooking(d, cfg.id, s.newId), ["confirmed", "cancelled", "void"]],
     ["cancel the original (cascade)", (d, s) => db.cancelBooking(d, cfg.id, s.oldId), ["cancelled", "cancelled", "void"]],
   ]) {
@@ -143,6 +143,65 @@ test("cancel vs create race on real D1, both orders: no request stays active for
     assert.equal(await st(oid), "cancelled");
     assert.notEqual(await rs(`re-n${i}`), "active", `round ${round}: request left active`);
     assert.notEqual(await st(`re-n${i}`), "pending", `round ${round}: orphan pending booking`);
+  }
+});
+
+const foreign = (id, startTs, status = "pending") => DB.prepare("INSERT INTO bookings (id,client,phone,name,service,reason,start,end,status,gcal_id,created) VALUES (?,?,?,?,?,?,?,?,?,NULL,?)").bind(id, "other-biz", "35799555555", "Ξένος", "cleaning", "", startTs, startTs + H, status, Date.now()).run();
+
+test("CROSS-TENANT collision on real D1: first INSERT with 0 changes + foreign pending booking => no request, nothing of theirs changes", async () => {
+  for (const overlap of [false, true]) {
+    const i = ++k, oid = `xo${i}`, fid = `xf${i}`;
+    await db.addBooking(DB, mk(oid, base + (1500 + i * 8) * H));
+    await foreign(fid, base + (1501 + i * 8) * H + (overlap ? 0 : 48 * H));
+    const before = await snapshot();
+    const nb = mk(fid, base + (1501 + i * 8) * H + (overlap ? 0 : 72 * H), "pending");
+    assert.equal((await db.requestReplacement(DB, nb, oid)).ok, false);
+    assert.equal(await snapshot(), before, "nothing created, nothing changed");
+    assert.equal(await db.terminateReplacement(DB, cfg.id, fid, "expired", "expired", { expiredBy: Date.now() + 1e13 }), false);
+    assert.deepEqual(await db.finalizeReplacement(DB, cfg.id, fid), { ok: false, reason: "stale" });
+    assert.equal((await db.cancelBooking(DB, cfg.id, fid)).ok, false);
+    assert.equal((await db.rejectBooking(DB, cfg.id, fid)).ok, false);
+    assert.equal(await st(fid), "pending");
+    assert.equal(await db.getBookingOf(DB, cfg.id, fid), null);
+  }
+  // a corrupted request row pointing at the foreign booking cannot move it either
+  const i = ++k, oid = `xp${i}`, fid = `xq${i}`;
+  await db.addBooking(DB, mk(oid, base + (2500 + i * 8) * H)); await foreign(fid, base + (2501 + i * 8) * H);
+  await DB.prepare("INSERT INTO replacements (new_id,old_id,client,phone,status,ts,expires_at) VALUES (?,?,?,?,'active',1,2)").bind(fid, oid, cfg.id, "35799111111").run();
+  assert.equal(await db.terminateReplacement(DB, cfg.id, fid, "expired", "expired", { expiredBy: Date.now() }), false);
+  assert.equal((await db.finalizeReplacement(DB, cfg.id, fid, 0)).ok, false);
+  assert.equal(await st(fid), "pending", "foreign booking untouched");
+});
+
+test("reject of a pending original cascades atomically on real D1; rollback, retry and both race orders", async () => {
+  const mkPending = async (tag) => { const i = ++k, oid = `ro${tag}${i}`; await db.addBooking(DB, mk(oid, base + (3000 + i * 8) * H, "pending")); return oid; };
+  // plain cascade + rollback + retry
+  { const oid = await mkPending("a"); const nid = `rn${k}`;
+    assert.deepEqual(await db.requestReplacement(DB, mk(nid, base + (3003 + k * 8) * H, "pending"), oid), { ok: true });
+    const before = await snapshot();
+    await assert.rejects(db.rejectBooking(faulty({ fail: true }), cfg.id, oid), /nonexistent_table|D1_ERROR/);
+    assert.equal(await snapshot(), before);
+    assert.deepEqual(await db.rejectBooking(DB, cfg.id, oid), { ok: true, cascaded: true });
+    assert.deepEqual([await st(oid), await st(nid), await rs(nid)], ["rejected", "cancelled", "void"]);
+    assert.equal((await db.rejectBooking(DB, cfg.id, oid)).ok, false, "repeat is a no-op"); }
+  // request arrives between decision and transaction
+  { const oid = await mkPending("b"); const nid = `late${k}`;
+    const inject = { before: async () => { assert.equal((await db.requestReplacement(DB, mk(nid, base + (3003 + k * 8) * H, "pending"), oid)).ok, true); } };
+    assert.equal((await db.rejectBooking(faulty(inject), cfg.id, oid)).cascaded, true);
+    assert.deepEqual([await st(oid), await st(nid), await rs(nid)], ["rejected", "cancelled", "void"]); }
+  // reject first, request later
+  { const oid = await mkPending("c"); await db.rejectBooking(DB, cfg.id, oid);
+    const before = await snapshot();
+    assert.equal((await db.requestReplacement(DB, mk(`z${k}`, base + (3003 + k * 8) * H, "pending"), oid)).ok, false);
+    assert.equal(await snapshot(), before); }
+  // genuinely concurrent, both call orders
+  for (let round = 0; round < 20; round++) {
+    const oid = await mkPending("d"); const nid = `rr${k}`;
+    const ops = [() => db.rejectBooking(DB, cfg.id, oid), () => db.requestReplacement(DB, mk(nid, base + (3003 + k * 8) * H, "pending"), oid)];
+    await Promise.all((round % 2 ? ops.reverse() : ops).map((o) => o()));
+    assert.equal(await st(oid), "rejected");
+    assert.notEqual(await rs(nid), "active", `round ${round}`);
+    assert.notEqual(await st(nid), "pending", `round ${round}`);
   }
 });
 

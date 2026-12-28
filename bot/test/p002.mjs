@@ -474,9 +474,9 @@ test("EXPIRY is enforced at approval time even if the hourly job has not run", a
   // exact boundary: expires_at == now is expired; one ms before is still valid
   const g = fresh(); const oid = await bookConfirmed(g); const nid = await askReschedule(g, oid, 6);
   const t = Date.now();
-  assert.deepEqual(await db.finalizeReplacement(g.env.DB, nid, rep(g.sqlite, nid).expires_at), { ok: false, reason: "expired" });
+  assert.deepEqual(await db.finalizeReplacement(g.env.DB, g.cfg.id, nid, rep(g.sqlite, nid).expires_at), { ok: false, reason: "expired" });
   assert.equal(bk(g.sqlite, oid).status, "confirmed");
-  assert.deepEqual(await db.finalizeReplacement(g.env.DB, nid, rep(g.sqlite, nid).expires_at - 1), { ok: true });
+  assert.deepEqual(await db.finalizeReplacement(g.env.DB, g.cfg.id, nid, rep(g.sqlite, nid).expires_at - 1), { ok: true });
   void t;
 });
 
@@ -533,15 +533,15 @@ test("ATOMICITY: every failed condition leaves the data untouched; the request+b
     const s = await mkState();
     breakIt(s);
     const before = snapshot(s.f.sqlite);
-    const r = await db.finalizeReplacement(s.f.env.DB, s.newId);
+    const r = await db.finalizeReplacement(s.f.env.DB, s.f.cfg.id, s.newId);
     assert.equal(r.ok, false, name);
     assert.equal(snapshot(s.f.sqlite), before, `${name}: nothing may change`);
   }
   // no half swap: original confirmed <=> replacement not confirmed, after the happy path too
   const s = await mkState();
-  assert.deepEqual(await db.finalizeReplacement(s.f.env.DB, s.newId), { ok: true });
+  assert.deepEqual(await db.finalizeReplacement(s.f.env.DB, s.f.cfg.id, s.newId), { ok: true });
   assert.equal(bk(s.f.sqlite, s.oldId).status, "cancelled"); assert.equal(bk(s.f.sqlite, s.newId).status, "confirmed");
-  assert.deepEqual(await db.finalizeReplacement(s.f.env.DB, s.newId), { ok: false, reason: "stale" }, "second approval is a no-op");
+  assert.deepEqual(await db.finalizeReplacement(s.f.env.DB, s.f.cfg.id, s.newId), { ok: false, reason: "stale" }, "second approval is a no-op");
   // batch semantics: an error in a later statement rolls back the earlier ones (D1 batch = one transaction)
   const t = fresh();
   await assert.rejects(t.env.DB.batch([
@@ -646,6 +646,121 @@ test("CANCEL vs CREATE race, both orders, deterministic: the original is never c
     assert.equal(a, "cancelled");
     assert.equal(rows(sqlite, "SELECT * FROM replacements WHERE status='active'").length, 0, `order ${order}: no request left active`);
     assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE status IN ('pending','confirmed')").length, 0, `order ${order}: no orphan pending booking`);
+  }
+});
+
+
+// ---------------- Codex review round 3 ----------------
+async function bookPending(f, phone = PH, slotIdx = 0) {
+  const { env, cfg, ai, sqlite } = f;
+  const before = new Set(rows(sqlite, "SELECT id FROM bookings").map((r) => r.id));
+  ai.next = J({ action: "book", slot: await slotAt(env, cfg, slotIdx), service: "cleaning", name: "Μαρία" });
+  await brain.onCustomer(env, cfg, wh(phone, "κλείσε", nextId()), "https://bot");
+  const b = rows(sqlite, "SELECT * FROM bookings").find((r) => !before.has(r.id));
+  assert.equal(b.status, "pending");
+  return b.id;
+}
+const seedOtherTenant = (sqlite, id, startTs, status = "pending") =>
+  sqlite.prepare("INSERT INTO bookings (id,client,phone,name,service,reason,start,end,status,gcal_id,created) VALUES (?,?,?,?,?,?,?,?,?,NULL,?)")
+    .run(id, "other-biz", "35799555555", "Ξένος", "cleaning", "", startTs, startTs + 3600e3, status, Date.now());
+
+test("CROSS-TENANT ID COLLISION: a request can never attach to another business's booking, nothing of theirs changes, no notification to them", async () => {
+  for (const overlap of [false, true]) {
+    const f = fresh(); const { env, cfg, sqlite } = f; const A = await bookConfirmed(f);
+    const t0 = Date.now() + 30 * 864e5;
+    // the foreign booking: pending, other business, other phone; same id the new replacement would get
+    seedOtherTenant(sqlite, "dup-id", overlap ? bk(sqlite, A).start + 7 * 864e5 : t0);
+    // the new replacement overlaps the foreign booking's time too when overlap=true (first INSERT => 0 changes for two reasons)
+    const nb = { ...mkB(cfg, "dup-id", PH, overlap ? bk(sqlite, A).start + 7 * 864e5 : t0 + 5 * 864e5), };
+    const before = snapshot(sqlite);
+    const r = await db.requestReplacement(env.DB, nb, A);
+    assert.equal(r.ok, false, "refused");
+    assert.equal(snapshot(sqlite), before, "no request row, nothing changed anywhere");
+    assert.equal(rows(sqlite, "SELECT * FROM replacements").length, 0);
+    // later expiry / cron / owner actions can never reach the foreign booking
+    await brain.expireReplacements(env, [cfg]);
+    await brain.hourly?.(env, [cfg]).catch?.(() => {});
+    assert.equal(bk(sqlite, "dup-id").status, "pending", "foreign booking untouched");
+    assert.equal(snapshot(sqlite), before);
+    assert.equal(textsTo("35799555555").length, 0, "foreign customer never notified");
+    // direct calls with the foreign id, as the wrong business
+    assert.equal(await db.terminateReplacement(env.DB, cfg.id, "dup-id", "expired", "expired", { expiredBy: Date.now() + 1e12 }), false);
+    assert.deepEqual(await db.finalizeReplacement(env.DB, cfg.id, "dup-id"), { ok: false, reason: "stale" });
+    assert.equal(await db.getBookingOf(env.DB, cfg.id, "dup-id"), null);
+    assert.equal((await brain.reject(env, cfg, bk(sqlite, "dup-id"))).done, false);
+    assert.equal(bk(sqlite, "dup-id").status, "pending");
+  }
+  // a replacement row crafted for the foreign id (a corrupted/legacy row) still cannot move the foreign booking
+  const g = fresh(); const A = await bookConfirmed(g);
+  seedOtherTenant(g.sqlite, "dup2", Date.now() + 40 * 864e5);
+  g.sqlite.prepare("INSERT INTO replacements (new_id,old_id,client,phone,status,ts,expires_at) VALUES ('dup2',?,?,?, 'active',1,2)").run(A, g.cfg.id, PH);
+  const snap = snapshot(g.sqlite);
+  await brain.expireReplacements(g.env, [g.cfg]);
+  assert.equal(bk(g.sqlite, "dup2").status, "pending", "foreign booking is not expired");
+  assert.equal(textsTo("35799555555").length, 0);
+  void snap;
+  // full-length UUIDs for new bookings
+  const h = fresh(); const B = await bookConfirmed(h);
+  assert.match(B, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+});
+
+test("REJECT of a pending ORIGINAL cascades to its waiting replacement, atomically; the customer is not told the original 'stays'", async () => {
+  const f = fresh(); const { env, cfg, sqlite } = f;
+  const A = await bookPending(f);
+  const B = await askReschedule(f, A, 6);
+  assert.ok(B, "replacement requested on a pending original");
+  const nBefore = textsTo(PH).length;
+  await owner(f, "no", A);
+  assert.deepEqual([bk(sqlite, A).status, bk(sqlite, B).status, rep(sqlite, B).status], ["rejected", "cancelled", "void"]);
+  assert.equal(rows(sqlite, "SELECT * FROM replacements WHERE status='active'").length, 0);
+  assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE status IN ('pending','confirmed')").length, 0);
+  await brain.expireReplacements(env, [cfg]);
+  const all = textsTo(PH).slice(nBefore).join("\n");
+  assert.ok(all.length > 0, "customer is informed");
+  assert.doesNotMatch(all, /ΠΑΡΑΜΕΝΕΙ|παραμένει|STAYS|stays/i, "never claims an inactive original stays");
+  // approving the (now cancelled) replacement is refused
+  assert.equal((await brain.confirm(env, cfg, bk(sqlite, B))).done, false);
+  // legacy / orphan: original already inactive, request still active -> expiry closes it with a neutral message
+  const g = fresh(); const A2 = await bookPending(g); const B2 = await askReschedule(g, A2, 6);
+  g.sqlite.prepare("UPDATE bookings SET status='rejected' WHERE id=?").run(A2);
+  g.sqlite.prepare("UPDATE replacements SET expires_at=1 WHERE new_id=?").run(B2);
+  await brain.expireReplacements(g.env, [g.cfg]);
+  assert.equal(rep(g.sqlite, B2).status, "expired");
+  assert.doesNotMatch(textsTo(PH).at(-1), /ΠΑΡΑΜΕΝΕΙ|παραμένει/i);
+});
+
+test("REJECT vs CREATE race, both orders, deterministic; rollback and retry", async () => {
+  // request arrives after reject() chose its path but before its transaction: cascaded
+  { const f = fresh(); const { env, cfg, sqlite } = f; const A = await bookPending(f);
+    const { h, DB } = faulty(env.DB); const fenv = { ...env, DB };
+    h.before = async () => { assert.deepEqual(await db.requestReplacement(env.DB, mkB(cfg, "late-r", PH, Date.now() + 15 * 864e5), A), { ok: true }); };
+    assert.equal((await brain.reject(fenv, cfg, bk(sqlite, A))).done, true);
+    assert.deepEqual([bk(sqlite, A).status, bk(sqlite, "late-r").status, rep(sqlite, "late-r").status], ["rejected", "cancelled", "void"]); }
+  // reject first, request after: refused, no orphan
+  { const f = fresh(); const { env, cfg, sqlite } = f; const A = await bookPending(f);
+    await brain.reject(env, cfg, bk(sqlite, A));
+    const before = snapshot(sqlite);
+    assert.equal((await db.requestReplacement(env.DB, mkB(cfg, "late-s", PH, Date.now() + 15 * 864e5), A)).ok, false);
+    assert.equal(snapshot(sqlite), before); }
+  // true concurrency, both call orders
+  for (const order of [0, 1]) {
+    const f = fresh(); const { env, cfg, sqlite } = f; const A = await bookPending(f);
+    const ops = [() => brain.reject(env, cfg, bk(sqlite, A)), () => db.requestReplacement(env.DB, mkB(cfg, "race-r", PH, Date.now() + 15 * 864e5), A)];
+    await Promise.all((order ? ops.reverse() : ops).map((o) => o()));
+    assert.equal(bk(sqlite, A).status, "rejected");
+    assert.equal(rows(sqlite, "SELECT * FROM replacements WHERE status='active'").length, 0, `order ${order}`);
+    assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE status IN ('pending','confirmed')").length, 0, `order ${order}`);
+  }
+  // fault injection: failure inside the reject transaction leaves everything as it was; retry completes
+  for (const failAt of ["UPDATE bookings SET status", "UPDATE replacements SET status"]) {
+    const f = fresh(); const { cfg, sqlite } = f; const A = await bookPending(f); const B = await askReschedule(f, A, 6);
+    const { h, DB } = faulty(f.env.DB); const fenv = { ...f.env, DB };
+    const before = snapshot(sqlite); h.fail = failAt;
+    await assert.rejects(Promise.resolve().then(() => brain.reject(fenv, cfg, bk(sqlite, A))), /injected/);
+    assert.equal(snapshot(sqlite), before, failAt);
+    assert.equal((await brain.reject(f.env, cfg, bk(sqlite, A))).done, true);
+    assert.deepEqual([bk(sqlite, A).status, bk(sqlite, B).status, rep(sqlite, B).status], ["rejected", "cancelled", "void"]);
+    assert.equal((await brain.reject(f.env, cfg, bk(sqlite, A))).done, false, "repeat is harmless");
   }
 });
 
