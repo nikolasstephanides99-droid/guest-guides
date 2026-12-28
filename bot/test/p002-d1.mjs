@@ -75,7 +75,7 @@ test("finalize: success is complete, repeating it is a no-op; every failed condi
     "expired": async (s, mark) => { await mark(); return db.finalizeReplacement(DB, s.newId, Date.now() + 25 * H); },
     "original gone": async (s, mark) => { await DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=?").bind(s.oldId).run(); await mark(); return db.finalizeReplacement(DB, s.newId); },
     "replacement not pending": async (s, mark) => { await DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=?").bind(s.newId).run(); await mark(); return db.finalizeReplacement(DB, s.newId); },
-    "request closed": async (s, mark) => { await db.claimReplacement(DB, s.newId, "void"); await mark(); return db.finalizeReplacement(DB, s.newId); },
+    "request closed": async (s, mark) => { await DB.prepare("UPDATE replacements SET status='void' WHERE new_id=?").bind(s.newId).run(); await mark(); return db.finalizeReplacement(DB, s.newId); },
   };
   for (const [name, run] of Object.entries(cases)) {
     const s = await seed();
@@ -83,6 +83,66 @@ test("finalize: success is complete, repeating it is a no-op; every failed condi
     const r = await run(s, async () => { pre = await snapshot(); });
     assert.equal(r.ok, false, name);
     assert.equal(await snapshot(), pre, `${name}: finalize changed nothing`);
+  }
+});
+
+// DB wrapper: appends a statement that always fails to the next batch (=> the whole batch must roll back), or runs a
+// hook right before the next batch (to simulate another request arriving while this one is paused).
+const faulty = (inject) => ({ prepare: (q) => DB.prepare(q), batch: async (l) => { if (inject.before) { const f = inject.before; inject.before = null; await f(); } return DB.batch(inject.fail ? [...l, DB.prepare("INSERT INTO nonexistent_table VALUES (1)")] : l); } });
+
+test("NO CHAINS on real D1: a waiting replacement cannot be rescheduled (A -> B -> C refused, nothing left behind)", async () => {
+  const { oldId, newId } = await seed();
+  const before = await snapshot();
+  assert.deepEqual(await db.requestReplacement(DB, mk("chain-c", base + 700 * H, "pending"), newId), { ok: false, reason: "nested" });
+  assert.equal(await snapshot(), before);
+  // after approval the ex-replacement is an ordinary booking again
+  assert.deepEqual(await db.finalizeReplacement(DB, newId), { ok: true });
+  assert.deepEqual(await db.requestReplacement(DB, mk("chain-d", base + 710 * H, "pending"), newId), { ok: true });
+  void oldId;
+});
+
+test("terminal transitions are atomic on real D1: an injected failure rolls everything back, the retry succeeds", async () => {
+  const inject = { fail: true };
+  const bad = faulty(inject);
+  // reject / cancel of the request
+  for (const [name, run, expect] of [
+    ["reject", (d, s) => db.terminateReplacement(d, s.newId, "void", "rejected"), ["confirmed", "rejected", "void"]],
+    ["expire", (d, s) => db.terminateReplacement(d, s.newId, "expired", "expired", { expiredBy: Date.now() + 25 * H }), ["confirmed", "expired", "expired"]],
+    ["cancel the request", (d, s) => db.cancelBooking(d, cfg.id, s.newId), ["confirmed", "cancelled", "void"]],
+    ["cancel the original (cascade)", (d, s) => db.cancelBooking(d, cfg.id, s.oldId), ["cancelled", "cancelled", "void"]],
+  ]) {
+    const s = await seed();
+    const before = await snapshot();
+    await assert.rejects(run(bad, s), /nonexistent_table|D1_ERROR/, name);
+    assert.equal(await snapshot(), before, `${name}: failed transaction left nothing behind`);
+    assert.ok(await run(DB, s), `${name}: retry`);
+    assert.deepEqual([await st(s.oldId), await st(s.newId), await rs(s.newId)], expect, name);
+    const again = await run(DB, s);
+    assert.ok(!again || again.ok === false || again === false, `${name}: repeating does nothing more`);
+  }
+});
+
+test("cancel vs create race on real D1, both orders: no request stays active for a cancelled original", async () => {
+  // request created after cancel() "decided" but before its transaction: cascaded
+  { const i = ++k, oid = `rc${i}`; await db.addBooking(DB, mk(oid, base + (800 + i * 5) * H));
+    const inject = { before: async () => { assert.deepEqual(await db.requestReplacement(DB, mk(`late${i}`, base + (801 + i * 5) * H + 24 * H, "pending"), oid), { ok: true }); } };
+    const r = await db.cancelBooking(faulty(inject), cfg.id, oid);
+    assert.equal(r.ok, true); assert.equal(r.cascaded, true);
+    assert.deepEqual([await st(oid), await st(`late${i}`), await rs(`late${i}`)], ["cancelled", "cancelled", "void"]); }
+  // cancel first, request later: refused, no orphan
+  { const i = ++k, oid = `rd${i}`; await db.addBooking(DB, mk(oid, base + (900 + i * 5) * H));
+    await db.cancelBooking(DB, cfg.id, oid);
+    const before = await snapshot();
+    assert.equal((await db.requestReplacement(DB, mk(`late${i}`, base + (901 + i * 5) * H + 24 * H, "pending"), oid)).ok, false);
+    assert.equal(await snapshot(), before); }
+  // genuinely concurrent, both call orders, repeated
+  for (let round = 0; round < 20; round++) {
+    const i = ++k, oid = `re${i}`; await db.addBooking(DB, mk(oid, base + (1000 + i * 5) * H));
+    const ops = [() => db.cancelBooking(DB, cfg.id, oid), () => db.requestReplacement(DB, mk(`re-n${i}`, base + (1001 + i * 5) * H + 24 * H, "pending"), oid)];
+    await Promise.all((round % 2 ? ops.reverse() : ops).map((o) => o()));
+    assert.equal(await st(oid), "cancelled");
+    assert.notEqual(await rs(`re-n${i}`), "active", `round ${round}: request left active`);
+    assert.notEqual(await st(`re-n${i}`), "pending", `round ${round}: orphan pending booking`);
   }
 });
 

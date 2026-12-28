@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 export function makeDB() {
   const sqlite = new DatabaseSync(":memory:");
   const stmt = (sql, args = []) => ({
+    sql,
     bind: (...a) => stmt(sql, a),
     runSync: () => ({ meta: { changes: Number(sqlite.prepare(sql).run(...args).changes) } }),
     run: async () => ({ meta: { changes: Number(sqlite.prepare(sql).run(...args).changes) } }),

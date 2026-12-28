@@ -551,6 +551,104 @@ test("ATOMICITY: every failed condition leaves the data untouched; the request+b
   assert.equal(rows(t.sqlite, "SELECT * FROM corrections").length, 0);
 });
 
+
+// ---------------- Codex review round 2 ----------------
+// DB wrapper for fault injection: throws on the first statement whose SQL contains `h.fail`, and can run a hook
+// just before the next batch (to simulate "another request arrives while this one is paused").
+function faulty(DB) {
+  const h = { fail: null, before: null };
+  const wrap = (st) => ({
+    sql: st.sql,
+    bind: (...a) => wrap(st.bind(...a)),
+    run: (...x) => st.run(...x), all: (...x) => st.all(...x), first: (...x) => st.first(...x),
+    runSync: () => { if (h.fail && st.sql.includes(h.fail)) { h.fail = null; throw new Error("injected DB failure"); } return st.runSync(); },
+  });
+  return { h, DB: { prepare: (q) => wrap(DB.prepare(q)), batch: async (l) => { if (h.before) { const f = h.before; h.before = null; await f(); } return DB.batch(l); } } };
+}
+const mkB = (cfg, id, phone, startTs, status = "pending") => ({ id, client: cfg.id, phone, name: "n", service: "cleaning", reason: "", start: startTs, end: startTs + 3600e3, status });
+
+test("NO CHAINS: a waiting replacement cannot itself be rescheduled (A confirmed -> B pending -> C refused), enforced by the database", async () => {
+  const f = fresh(); const { env, cfg, sqlite } = f;
+  const A = await bookConfirmed(f);
+  const B = await askReschedule(f, A, 6);
+  const before = snapshot(sqlite);
+  // through the customer conversation
+  f.ai.next = J({ action: "reschedule", booking_id: B, slot: await slotAt(env, cfg, 12), service: "cleaning", name: "Μαρία" });
+  await brain.onCustomer(env, cfg, wh(PH, "άλλη αλλαγή", nextId()), "https://bot");
+  assert.match(lastTo(PH), /ήδη αίτημα αλλαγής σε αναμονή/);
+  assert.equal(snapshot(sqlite), before, "nothing created");
+  // directly at database level (does not rely on the brain's pre-check)
+  const r = await db.requestReplacement(env.DB, mkB(cfg, "cc", PH, Date.now() + 20 * 864e5), B);
+  assert.deepEqual(r, { ok: false, reason: "nested" });
+  assert.equal(snapshot(sqlite), before, "no orphan booking, no request");
+  // the original A is still protected by the one-active-request index
+  assert.deepEqual(await db.requestReplacement(env.DB, mkB(cfg, "cd", PH, Date.now() + 21 * 864e5), A), { ok: false, reason: "open" });
+  // once B is APPROVED it is an ordinary booking again and can be rescheduled normally
+  await owner(f, "ok", B);
+  const C = await askReschedule(f, B, 12);
+  assert.ok(C, "a confirmed (ex-replacement) booking can be moved");
+  await owner(f, "ok", C);
+  assert.deepEqual(rows(sqlite, "SELECT status FROM bookings WHERE status IN ('pending','confirmed')").map((x) => x.status), ["confirmed"], "exactly one live appointment at the end");
+  assert.equal(rows(sqlite, "SELECT * FROM replacements WHERE status='active'").length, 0);
+  // a REJECTED / cancelled replacement is not active any more: it is no chain risk and the original can be moved again
+  const g = fresh(); const A2 = await bookConfirmed(g); const B2 = await askReschedule(g, A2, 6);
+  await owner(g, "no", B2);
+  assert.ok(await askReschedule(g, A2, 8), "original can ask again after a rejection");
+});
+
+test("TERMINAL transitions are atomic: an injected DB failure leaves request AND booking untouched, a retry works (reject, expiry, cancel of the request, cancel of the original)", async () => {
+  const scenarios = {
+    reject: { run: (e, cfg, s) => brain.reject(e, cfg, bk(s.sqlite, s.B)), ok: (s) => [bk(s.sqlite, s.A).status, bk(s.sqlite, s.B).status, rep(s.sqlite, s.B).status].join() === "confirmed,rejected,void" },
+    expire: { prep: (s) => s.sqlite.prepare("UPDATE replacements SET expires_at=1 WHERE new_id=?").run(s.B), run: (e, cfg) => brain.expireReplacements(e, [cfg]), ok: (s) => [bk(s.sqlite, s.A).status, bk(s.sqlite, s.B).status, rep(s.sqlite, s.B).status].join() === "confirmed,expired,expired" },
+    cancelRequest: { run: (e, cfg, s) => brain.cancel(e, cfg, bk(s.sqlite, s.B), "customer"), ok: (s) => [bk(s.sqlite, s.A).status, bk(s.sqlite, s.B).status, rep(s.sqlite, s.B).status].join() === "confirmed,cancelled,void" },
+    cancelOriginal: { run: (e, cfg, s) => brain.cancel(e, cfg, bk(s.sqlite, s.A), "business"), ok: (s) => [bk(s.sqlite, s.A).status, bk(s.sqlite, s.B).status, rep(s.sqlite, s.B).status].join() === "cancelled,cancelled,void" },
+  };
+  for (const [name, sc] of Object.entries(scenarios)) {
+    for (const failAt of ["UPDATE bookings SET status", "UPDATE replacements SET status"]) { // fail at the 1st, then at a later statement
+      const f = fresh(); const A = await bookConfirmed(f); const B = await askReschedule(f, A, 6);
+      const s = { ...f, A, B };
+      sc.prep?.(s);
+      const { h, DB } = faulty(f.env.DB);
+      const fenv = { ...f.env, DB };
+      const before = snapshot(f.sqlite);
+      h.fail = failAt;
+      await assert.rejects(Promise.resolve().then(() => sc.run(fenv, f.cfg, s)), /injected/, `${name}@${failAt}`);
+      assert.equal(snapshot(f.sqlite), before, `${name}@${failAt}: failure must leave NOTHING half-done`);
+      if (name === "expire") assert.equal((await db.staleReplacements(f.env.DB)).length, 1, "still found by the next cron run");
+      await sc.run(f.env, f.cfg, s); // retry without the fault
+      assert.ok(sc.ok(s), `${name}@${failAt}: retry completes (${snapshot(f.sqlite)})`);
+      await sc.run(f.env, f.cfg, s); // and repeating is harmless
+      assert.ok(sc.ok(s), `${name}: idempotent`);
+    }
+  }
+});
+
+test("CANCEL vs CREATE race, both orders, deterministic: the original is never cancelled while a request stays active", async () => {
+  // order 1: the request is created AFTER cancel() decided what to do but BEFORE its transaction runs
+  { const f = fresh(); const { env, cfg, sqlite } = f; const A = await bookConfirmed(f);
+    const { h, DB } = faulty(env.DB); const fenv = { ...env, DB };
+    h.before = async () => { assert.deepEqual(await db.requestReplacement(env.DB, mkB(cfg, "late1", PH, Date.now() + 15 * 864e5), A), { ok: true }); };
+    const r = await brain.cancel(fenv, cfg, bk(sqlite, A), "customer");
+    assert.equal(r.done, true);
+    assert.deepEqual([bk(sqlite, A).status, bk(sqlite, "late1").status, rep(sqlite, "late1").status], ["cancelled", "cancelled", "void"], "late request was cascaded in the same transaction"); }
+  // order 2: cancel completes first, then the request arrives -> refused, nothing left behind
+  { const f = fresh(); const { env, cfg, sqlite } = f; const A = await bookConfirmed(f);
+    await brain.cancel(env, cfg, bk(sqlite, A), "business");
+    const before = snapshot(sqlite);
+    assert.deepEqual(await db.requestReplacement(env.DB, mkB(cfg, "late2", PH, Date.now() + 15 * 864e5), A), { ok: false, reason: "taken" });
+    assert.equal(snapshot(sqlite), before, "no orphan booking or request"); }
+  // true concurrency in both call orders
+  for (const order of [0, 1]) {
+    const f = fresh(); const { env, cfg, sqlite } = f; const A = await bookConfirmed(f);
+    const ops = [() => brain.cancel(env, cfg, bk(sqlite, A), "customer"), () => db.requestReplacement(env.DB, mkB(cfg, "race", PH, Date.now() + 15 * 864e5), A)];
+    await Promise.all(order ? ops.reverse().map((o) => o()) : ops.map((o) => o()));
+    const a = bk(sqlite, A).status;
+    assert.equal(a, "cancelled");
+    assert.equal(rows(sqlite, "SELECT * FROM replacements WHERE status='active'").length, 0, `order ${order}: no request left active`);
+    assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE status IN ('pending','confirmed')").length, 0, `order ${order}: no orphan pending booking`);
+  }
+});
+
 const only = process.env.ONLY ? new RegExp(process.env.ONLY) : null; // e.g. ONLY=APPROVED node test/p002.mjs
 for (const [name, fn] of tests.filter(([n]) => !only || only.test(n))) {
   try { await fn(); process.stdout.write(`  ✓ ${name}\n`); }

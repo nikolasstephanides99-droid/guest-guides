@@ -18,6 +18,7 @@ const T = {
   keepOldExpired: { el: "Η αλλαγή δεν επιβεβαιώθηκε εγκαίρως και ακυρώθηκε. Το αρχικό σας ραντεβού ΠΑΡΑΜΕΝΕΙ:", en: "The change was not confirmed in time and was cancelled. Your original appointment STAYS:", ru: "Перенос не был вовремя подтверждён и отменён. Ваша исходная запись СОХРАНЯЕТСЯ:" },
   changePending: { el: "Το αίτημα αλλαγής στάλθηκε. Το αρχικό σας ραντεβού παραμένει μέχρι να επιβεβαιωθεί η νέα ώρα.", en: "Your change request was sent. Your original appointment stays until the new time is confirmed.", ru: "Запрос на перенос отправлен. Исходная запись сохраняется, пока новое время не подтверждено." },
   changeOpen: { el: "Έχετε ήδη αίτημα αλλαγής σε αναμονή για αυτό το ραντεβού. Θα σας ενημερώσουμε μόλις απαντήσει η επιχείρηση.", en: "You already have a change request waiting for this appointment. We will tell you as soon as the business replies.", ru: "У вас уже есть запрос на перенос этой записи. Мы сообщим, как только бизнес ответит." },
+  isChange: { el: "Αυτό είναι ήδη αίτημα αλλαγής σε αναμονή και δεν μπορεί να αλλάξει ξανά. Περιμένετε την απάντηση της επιχείρησης ή ακυρώστε το αίτημα.", en: "That is already a change request waiting for an answer and cannot be changed again. Wait for the business to reply or cancel the request.", ru: "Это уже запрос на перенос, ожидающий ответа, его нельзя изменить снова. Дождитесь ответа бизнеса или отмените запрос." },
   stale: { el: "Η κατάσταση του ραντεβού μόλις άλλαξε. Παρακαλώ ελέγξτε τα ραντεβού σας και ξαναδοκιμάστε.", en: "The appointment status has just changed. Please check your appointments and try again.", ru: "Статус записи только что изменился. Проверьте свои записи и попробуйте снова." },
   nobooking: { el: "Δεν βρήκα το ραντεβού που αναφέρετε. Θα σας απαντήσει κάποιος από την επιχείρηση.", en: "I could not find that appointment. Someone from the business will reply to you.", ru: "Я не нашёл эту запись. Сотрудник вам ответит." },
   slow: { el: "Λάβαμε πολλά μηνύματα σε λίγη ώρα. Παρακαλώ δοκιμάστε ξανά σε λίγα λεπτά.", en: "We received many messages in a short time. Please try again in a few minutes.", ru: "Мы получили слишком много сообщений. Пожалуйста, попробуйте снова через несколько минут." },
@@ -110,7 +111,8 @@ export async function onCustomer(env, cfg, msg, origin) {
     } else {
       // The original stays untouched. A replacement is requested and swaps in ONLY when it is confirmed.
       const r = await requestBooking(env, cfg, phone, { ...out, service: out.service || old.service, name: out.name || old.name, reason: out.reason || old.reason }, L, contact, origin, old);
-      if (r.open) reply = pick(T.changeOpen, L);
+      if (r.nested) reply = pick(T.isChange, L);
+      else if (r.open) reply = pick(T.changeOpen, L);
       else if (!r.ok) reply = `${pick(T.taken, L)}\n${slotsForCustomer(r.slots || slots, cfg.timezone, L)}`;
       else if (r.pending) reply = `${reply ? reply + "\n\n" : ""}${pick(T.changePending, L)}`;
       else if (!r.swapped) reply = pick(T.stale, L); // lost a race: nothing was cancelled
@@ -251,6 +253,7 @@ async function requestBooking(env, cfg, phone, out, lang, contact, origin, repla
     // booking + request are inserted in ONE transaction: both or neither
     const q = await db.requestReplacement(env.DB, b, replaces.id);
     if (!q.ok && q.reason === "open") return { ok: false, open: true }; // lost a race with another request
+    if (!q.ok && q.reason === "nested") return { ok: false, nested: true }; // the booking is itself a waiting change request
     if (!q.ok) return { ok: false, slots: await availability(env, cfg, service.minutes, replaces).catch(() => slots) };
   } else if (!(await db.addBooking(env.DB, b))) {
     // The database decides who gets the slot: one atomic insert that fails if anything else overlaps.
@@ -317,13 +320,12 @@ export async function confirm(env, cfg, b) {
   return { done: true, notified, calendar };
 }
 
-// Ends a waiting request without touching the original. `tell` = inform the customer that the original stays.
+// Ends a waiting request without touching the original (atomic: request + replacement booking together).
+// `tell` = inform the customer that the original stays. Safe to retry: it does nothing if already ended.
 async function closeReplacement(env, cfg, rep, to, tell = true) {
-  if (!(await db.claimReplacement(env.DB, rep.new_id, to))) return false;
-  const nu = await db.getBooking(env.DB, rep.new_id);
-  if (!(await db.moveBooking(env.DB, rep.new_id, ["pending"], to === "expired" ? "expired" : "cancelled"))) return false;
-  await dropEvent(env, cfg, nu);
-  if (tell) await tellCustomer(env, cfg, nu, to === "expired" ? "keepOldExpired" : "keepOld", await db.getBooking(env.DB, rep.old_id));
+  const expired = to === "expired";
+  if (!(await db.terminateReplacement(env.DB, rep.new_id, expired ? "expired" : "void", expired ? "expired" : "cancelled", expired ? { expiredBy: Date.now() } : {}))) return false;
+  if (tell) await tellCustomer(env, cfg, await db.getBooking(env.DB, rep.new_id), expired ? "keepOldExpired" : "keepOld", await db.getBooking(env.DB, rep.old_id));
   return true;
 }
 
@@ -350,10 +352,8 @@ export async function reject(env, cfg, b) {
   if (b.client !== cfg.id) return { done: false }; // never act on another business's booking
   const rep = await db.replacementForNew(env.DB, b.id);
   if (rep?.client === cfg.id) {
-    // claim first: approve / cancel / expiry can no longer act on this request
-    if (!(await db.claimReplacement(env.DB, b.id, "void"))) return { done: false };
-    if (!(await db.moveBooking(env.DB, b.id, ["pending"], "rejected"))) return { done: false };
-    await dropEvent(env, cfg, b);
+    // one transaction: request + replacement booking; approve / cancel / expiry can no longer act on it
+    if (!(await db.terminateReplacement(env.DB, b.id, "void", "rejected"))) return { done: false };
     return { done: true, notified: await tellCustomer(env, cfg, b, "keepOld", await db.getBooking(env.DB, rep.old_id)) };
   }
   if (!(await db.moveBooking(env.DB, b.id, ["pending"], "rejected"))) return { done: false };
@@ -362,18 +362,11 @@ export async function reject(env, cfg, b) {
 
 export async function cancel(env, cfg, b, by) {
   if (b.client !== cfg.id) return { done: false }; // never act on another business's booking
-  // (1) b is a waiting replacement: end the request first; the ORIGINAL is never touched.
-  const own = await db.replacementForNew(env.DB, b.id);
-  if (own?.client === cfg.id && own.status === "active" && !(await db.claimReplacement(env.DB, b.id, "void"))) return { done: false };
-  // (2) the original is cancelled by ANYONE (customer, owner page, owner button, automatic): any waiting
-  // replacement request for it is cancelled too, so it can never be approved afterwards.
-  const waiting = await db.activeReplacementForOld(env.DB, cfg.id, b.id);
-  if (waiting && (await db.claimReplacement(env.DB, waiting.new_id, "void"))) {
-    if (await db.moveBooking(env.DB, waiting.new_id, ["pending"], "cancelled")) {
-      if (by === "customer") await notifyOwner(env, cfg, `❌ Ακυρώθηκε και το αίτημα αλλαγής ραντεβού του +${b.phone} (ο πελάτης ακύρωσε το αρχικό).`, null, null, waiting.new_id);
-    }
-  }
-  if (!(await db.moveBooking(env.DB, b.id, ["pending", "confirmed"], "cancelled"))) return { done: false };
+  // ONE transaction: the booking, the waiting replacement request of which it is the original (cascade, whoever
+  // cancels: customer, owner page, owner button, automatic) and its own request if it is itself a waiting replacement.
+  const r = await db.cancelBooking(env.DB, cfg.id, b.id);
+  if (!r.ok) return { done: false };
+  if (r.cascaded && by === "customer") await notifyOwner(env, cfg, `❌ Ακυρώθηκε και το αίτημα αλλαγής ραντεβού του +${b.phone} (ο πελάτης ακύρωσε το αρχικό).`, null, null, r.cascadedId);
   await dropEvent(env, cfg, b);
   if (by === "silent") return { done: true, notified: true };
   if (by === "customer") {

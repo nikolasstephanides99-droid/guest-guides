@@ -69,9 +69,10 @@ const insertBookingStmt = (db, b, excludeId = null, mustReplace = null) =>
     .prepare(`INSERT INTO bookings (id, client, phone, name, service, reason, start, end, status, gcal_id, created)
       SELECT ?,?,?,?,?,?,?,?,?,?,?
       WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE client=? AND status IN ('pending','confirmed') AND start<? AND end>? AND id IS NOT ?)
-      AND (? IS NULL OR EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND phone=? AND status IN ('pending','confirmed')))`)
+      AND (? IS NULL OR (EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND phone=? AND status IN ('pending','confirmed'))
+        AND NOT EXISTS (SELECT 1 FROM replacements WHERE new_id=? AND status='active')))`)
     .bind(b.id, b.client, b.phone, b.name, b.service, b.reason, b.start, b.end, b.status, b.gcal_id || null, now(), b.client, b.end, b.start, excludeId,
-      mustReplace, mustReplace, b.client, b.phone);
+      mustReplace, mustReplace, b.client, b.phone, mustReplace);
 export async function addBooking(db, b, excludeId = null) {
   const r = await insertBookingStmt(db, b, excludeId).run();
   return r.meta.changes > 0;
@@ -94,8 +95,10 @@ export const REPLACEMENT_TTL_MS = 24 * 3600e3;
 //  - the booking is inserted only if the slot is free (ignoring the original) AND the original is still active and
 //    belongs to this client and phone;
 //  - the request is inserted only if that booking exists; the unique index refuses a second active request for the
-//    same original (the error rolls back the whole batch, so no orphan booking is left behind).
-// Returns { ok } or { ok:false, reason: 'taken' | 'open' }.
+//    same original (the error rolls back the whole batch, so no orphan booking is left behind);
+//  - a booking that is itself a WAITING replacement can never be rescheduled again (no chains A->B->C): the
+//    insert refuses it inside the same transaction.
+// Returns { ok } or { ok:false, reason: 'taken' | 'open' | 'nested' }.
 export async function requestReplacement(db, b, oldId, ts = now()) {
   let res;
   try {
@@ -110,14 +113,42 @@ export async function requestReplacement(db, b, oldId, ts = now()) {
     if (/UNIQUE|constraint/i.test(String(e.message))) return { ok: false, reason: "open" };
     throw e;
   }
-  return res[0].meta.changes === 1 && res[1].meta.changes === 1 ? { ok: true } : { ok: false, reason: "taken" };
+  if (res[0].meta.changes === 1 && res[1].meta.changes === 1) return { ok: true };
+  if (await db.prepare(`SELECT 1 x FROM replacements WHERE new_id=? AND status='active'`).bind(oldId).first()) return { ok: false, reason: "nested" };
+  return { ok: false, reason: "taken" };
 }
 
-// Every way of ending a request (approve, reject, expire, customer cancel) first CLAIMS it: active -> to.
-// Only one of them can win, so approve/reject/cancel/expire can never both act.
-export async function claimReplacement(db, newId, to) {
-  const r = await db.prepare(`UPDATE replacements SET status=? WHERE new_id=? AND status='active'`).bind(to, newId).run();
-  return r.meta.changes > 0;
+// Ending a waiting request is ONE transaction that moves the replacement booking AND its request together,
+// and only while the request is still active (so approve / reject / cancel / expire can never both act).
+// toRepl: 'void' | 'expired'; toBooking: 'rejected' | 'cancelled' | 'expired'. expiredBy: only if expires_at <= it.
+// Returns true when this call ended the request. A failure rolls both statements back: nothing half-done, retry is safe.
+export async function terminateReplacement(db, newId, toRepl, toBooking, { expiredBy = null } = {}) {
+  const exp = expiredBy == null ? "" : " AND expires_at<=?";
+  const ex = expiredBy == null ? [] : [expiredBy];
+  const res = await db.batch([
+    db.prepare(`UPDATE bookings SET status=? WHERE id=? AND status='pending' AND EXISTS (SELECT 1 FROM replacements WHERE new_id=? AND status='active'${exp})`).bind(toBooking, newId, newId, ...ex),
+    db.prepare(`UPDATE replacements SET status=? WHERE new_id=? AND status='active'${exp} AND EXISTS (SELECT 1 FROM bookings WHERE id=? AND status=?)`).bind(toRepl, newId, ...ex, newId, toBooking),
+  ]);
+  return res[0].meta.changes === 1 && res[1].meta.changes === 1;
+}
+
+// Cancels a booking AND, in the same transaction, (a) the waiting replacement request of which it is the original
+// (booking + request), and (b) its own request if it is itself a waiting replacement. A request created before the
+// transaction is cascaded; one created after it is refused (the original is no longer active), so no state is left
+// where the original is cancelled but a request is still waiting.
+// Returns { ok } (ok = this call cancelled it) and { cascaded } (a waiting replacement was cancelled with it).
+export async function cancelBooking(db, client, id) {
+  const gone = `EXISTS (SELECT 1 FROM bookings WHERE id=? AND status='cancelled')`;
+  const res = await db.batch([
+    db.prepare(`UPDATE bookings SET status='cancelled' WHERE id=? AND client=? AND status IN ('pending','confirmed')`).bind(id, client),
+    db.prepare(`UPDATE bookings SET status='cancelled' WHERE client=? AND status='pending' AND id IN (SELECT new_id FROM replacements WHERE old_id=? AND status='active') AND ${gone}`).bind(client, id, id),
+    db.prepare(`UPDATE replacements SET status='void' WHERE client=? AND old_id=? AND status='active' AND ${gone}`).bind(client, id, id),
+    db.prepare(`UPDATE replacements SET status='void' WHERE client=? AND new_id=? AND status='active' AND ${gone}`).bind(client, id, id),
+  ]);
+  const ch = res.map((r) => r.meta.changes);
+  let cascadedId = null;
+  if (ch[0] === 1 && ch[1] === 1) cascadedId = (await db.prepare(`SELECT new_id FROM replacements WHERE client=? AND old_id=? AND status='void' ORDER BY ts DESC LIMIT 1`).bind(client, id).first())?.new_id ?? null;
+  return { ok: ch[0] === 1, cascaded: ch[1] === 1, cascadedId };
 }
 
 export async function replacementForNew(db, newId) {
