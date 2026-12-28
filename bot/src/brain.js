@@ -126,8 +126,9 @@ export async function onCustomer(env, cfg, msg, origin) {
 
   let out;
   let slots = [];
+  const memo = new Map(); // calendar answers reused within this one message
   try {
-    slots = await availability(env, cfg);
+    slots = await availability(env, cfg, undefined, null, memo);
     const system = await buildPrompt(env, cfg, phone, contact, slots);
     const hist = toChat(await db.history(DB, cfg.id, phone, privacyHigh(cfg) ? 8 : 14)); // masked: see toChat
     out = await complete(env, system, hist);
@@ -158,7 +159,7 @@ export async function onCustomer(env, cfg, msg, origin) {
 
   try {
   if (action === "book") {
-    const r = await propose(env, cfg, phone, out, L, contact, null);
+    const r = await propose(env, cfg, phone, out, L, contact, null, memo);
     if (r.ask) reply = `${before ? "" : pick(cfg.ai_disclosure, L) + "\n\n"}${r.ask}`; // missing / invalid details: ask, create nothing
     else { if (!before) await say(pick(cfg.ai_disclosure, L)); reply = ""; return; } // summary + buttons already sent
   } else if (action === "reschedule" && out.booking_id) {
@@ -168,7 +169,7 @@ export async function onCustomer(env, cfg, msg, origin) {
       await handoff(env, cfg, phone, origin);
     } else {
       // The original stays untouched. Only a confirmed proposal creates a replacement request (P0-02 rules apply then).
-      const r = await propose(env, cfg, phone, out, L, contact, old);
+      const r = await propose(env, cfg, phone, out, L, contact, old, memo);
       if (r.ask) reply = `${before ? "" : pick(cfg.ai_disclosure, L) + "\n\n"}${r.ask}`;
       else { if (!before) await say(pick(cfg.ai_disclosure, L)); reply = ""; return; }
     }
@@ -222,14 +223,18 @@ function toChat(rows) {
 // Free slots for the next booking_days (calendar + our own pending/confirmed bookings).
 // `exclude` = the customer's own booking being moved: it must not block its own replacement
 // (our row, and the Google Calendar event with exactly its stored event id). Every other booking/event still blocks.
-export async function availability(env, cfg, minutes, exclude = null) {
+// `memo` (optional, one customer message): the Google Calendar answer is reused inside that ONE message (the prompt and the
+// proposal check would otherwise ask twice). Database busy times are always read fresh; button presses never use a memo.
+export async function availability(env, cfg, minutes, exclude = null, memo = null) {
   const from = Date.now(), to = from + ((cfg.booking_days || 14) + 1) * 864e5;
   const busy = (await db.activeBookings(env.DB, cfg.id, from, to)).filter((b) => b.id !== exclude?.id).map((b) => ({ start: b.start, end: b.end }));
   if (gcal.configured(cfg) && !gcal.enabled(env, cfg)) throw new Error("Google Calendar is configured for this business but its credentials are missing: availability cannot be verified");
   if (gcal.enabled(env, cfg)) {
     // Only the event whose ID is stored on the original booking is ignored. Without a stored event id nothing is
     // ignored (the slot stays blocked: safe). If the calendar cannot be read the error propagates (fail safely).
-    busy.push(...(exclude?.gcal_id ? await gcal.busyExcludingEvent(env, cfg, from, to, exclude.gcal_id) : await gcal.busy(env, cfg, from, to)));
+    const key = exclude?.gcal_id || "";
+    if (!memo?.has(key)) { const got = exclude?.gcal_id ? await gcal.busyExcludingEvent(env, cfg, from, to, exclude.gcal_id) : await gcal.busy(env, cfg, from, to); memo?.set(key, got); if (!memo) busy.push(...got); }
+    if (memo) busy.push(...memo.get(key));
   }
   return freeSlots(cfg, busy, from, minutes || cfg.slot_minutes);
 }
@@ -353,14 +358,14 @@ const summaryText = (cfg, p, old, L) => {
 
 // Validates, then opens ONE proposal (replacing any older open one of this customer) and sends the summary with
 // Yes/No buttons. Returns { ask } (a deterministic question, nothing created) or { proposed:true }.
-async function propose(env, cfg, phone, out, L, contact, old = null) {
+async function propose(env, cfg, phone, out, L, contact, old = null, memo = null) {
   const service = out.service ? cfg.services.find((s) => s.id === out.service) : old ? cfg.services.find((s) => s.id === old.service) : null;
   if (!service) return { ask: `${pick(T.askService, L)}\n${cfg.services.map((s) => `• ${pick(s.name, L)}`).join("\n")}` };
   const cand = cleanName(out.name) ? out.name : old?.name || contact.name;
   if (!validName(cand) || isSensitive(cand)) return { ask: pick(T.askName, L) }; // also covers a model putting health words into the name field
   const name = cleanName(cand);
   const start = out.slot ? strictLocalToTs(out.slot, cfg.timezone) : null; // strict: whole string, real date, DST-safe
-  const slots = await availability(env, cfg, service.minutes, old); // an error propagates: fail closed, nothing is created
+  const slots = await availability(env, cfg, service.minutes, old, memo); // an error propagates: fail closed, nothing is created
   if (!out.slot) return { ask: `${pick(T.askTime, L)}\n${slotList(slots, cfg, L)}` };
   if (!start || start <= Date.now() || !slots.includes(start)) return { ask: `${pick(T.taken, L)}\n${slotList(slots, cfg, L)}` };
   if (old) {
