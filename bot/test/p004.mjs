@@ -265,6 +265,18 @@ test("OWNER-authorized cancellation and the other paths are unchanged (business 
   assert.equal((await brain.cancel(f.env, { ...f.cfg, id: "clinic-b" }, bk(f.sqlite, O), "owner")).done, false, "tenant guard");
 });
 
+test("STATUS RESPONSES: unverified booking / cancellation / change claims (second wordings round) never reach the customer; the DB status is sent; FAQ unchanged", async () => {
+  const claims = ["Έχετε ραντεβού την Τρίτη στις 10:00.", "Σας περιμένουμε αύριο στις 11.", "I have put you down for Monday 09:00.", "Το ραντεβού σας μεταφέρθηκε στις 12:00", "Done! Cancelled.", "Εντάξει, το κανονίσαμε για Τετάρτη", "Ok, tomorrow 10:00 it is.", "Booked for you.", "To rantevou sas akirothike", "See you tomorrow at 10:00!"];
+  for (const action of ["none", "handoff"]) for (const text of claims) {
+    const f = fresh(); await say(f, PH, "ερώτηση", { action, reply: text });
+    assert.ok(!textsTo(PH).join("\n").includes(text), `${action}: claim reached the customer: ${text}`);
+    if (action === "none") assert.match(lastTo(PH), /Δεν υπάρχει ραντεβού|εκκρεμεί|Τα ραντεβού σας/, "deterministic status");
+  }
+  const g = fresh(); const A = await bookConfirmed(g); await say(g, PH, "τι έχω;", { action: "none", reply: "Το ραντεβού σας μεταφέρθηκε." });
+  assert.match(lastTo(PH), /Επιβεβαιωμένο|επιβεβαιωμένο|Confirmed|Τα ραντεβού σας/); assert.ok(!/μεταφέρθηκε/.test(lastTo(PH))); assert.equal(bk(g.sqlite, A).status, "confirmed");
+  for (const ok of ["Ανοίγουμε Δευτέρα με Παρασκευή 09:00-19:00.", "Cleaning costs 60 EUR.", "Έχετε ραντεβού ήδη;", "Free times: Tuesday 10:00, Wednesday 11:00", "Μπορείτε να ακυρώσετε έως 24 ώρες πριν."]) { const h = fresh(); await say(h, PH, "ερώτηση", { action: "none", reply: ok }); assert.ok(textsTo(PH).join("\n").includes(ok), ok); }
+});
+
 for (const [name, fn] of tests.filter(([n]) => !process.env.ONLY || new RegExp(process.env.ONLY).test(n))) {
   try { await fn(); process.stdout.write(`  ✓ ${name}\n`); }
   catch (e) { failed++; process.stdout.write(`  ✗ ${name}\n    ${String(e.stack || e).split("\n").slice(0, 9).join("\n    ")}\n`); }
