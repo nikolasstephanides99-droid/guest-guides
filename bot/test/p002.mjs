@@ -1,0 +1,406 @@
+// P0-02 safe rescheduling tests (offline: fake D1 on node:sqlite, fake Meta, fake Google, fake AI). Run: npm test
+import { readFileSync } from "node:fs";
+import { createHmac, generateKeyPairSync } from "node:crypto";
+import assert from "node:assert/strict";
+import * as brain from "../src/brain.js";
+import * as db from "../src/db.js";
+import * as auth from "../src/auth.js";
+import * as gcal from "../src/gcal.js";
+import { tsToLocal } from "../src/slots.js";
+import { parseWebhook, parseStatuses, verifySignature } from "../src/wa.js";
+import { business, admin } from "../src/pages.js";
+import worker from "../src/index.js";
+import { makeDB } from "./fakes.mjs";
+
+const SECRETS = ["admin-secret-XYZ", "sess-secret-XYZ", "WATOK_SECRET_XYZ", "app-secret-XYZ"];
+const BASE = JSON.parse(readFileSync(new URL("../clients/dental-sample.json", import.meta.url)));
+const OWNER = "35799000000";
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const SA = JSON.stringify({ client_email: "bot@test.iam.gserviceaccount.com", private_key: privateKey.export({ type: "pkcs8", format: "pem" }) });
+
+// ---- fake network: Meta (WhatsApp) and Google ----
+const net = {};
+const resetNet = () => Object.assign(net, { sent: [], n: 0, wa: null, google: null, calls: [] });
+globalThis.fetch = async (url, opt = {}) => {
+  url = String(url);
+  if (url.includes("graph.facebook.com")) {
+    const body = JSON.parse(opt.body);
+    net.sent.push(body);
+    const forced = net.wa ? await net.wa(body) : null;
+    if (forced === "throw") throw new TypeError("network down");
+    return forced || new Response(JSON.stringify({ messages: [{ id: `wamid.${++net.n}` }] }));
+  }
+  if (url.includes("oauth2.googleapis.com")) return Response.json({ access_token: "gtoken", expires_in: 3600 });
+  if (url.includes("googleapis.com/calendar")) { net.calls.push({ url, method: opt.method, body: opt.body ? JSON.parse(opt.body) : null }); return net.google(url, opt); }
+  throw new Error("unexpected fetch " + url);
+};
+const waFail = (code, status = 400) => new Response(JSON.stringify({ error: { code, message: "x" } }), { status });
+const toOwnerFails = (n) => (m) => (m.to === OWNER ? waFail(n) : null);
+
+// ---- no secret may ever reach a log line ----
+const logs = [];
+console.log = (...a) => logs.push(a.map(String).join(" "));
+
+// ---- fixture ----
+function fresh(over = {}, cfgOver = {}) {
+  resetNet();
+  const { DB, sqlite } = makeDB();
+  for (const s of db.SCHEMA) sqlite.exec(s);
+  const ai = { calls: 0, next: null, last: null, err: null };
+  const env = {
+    DB, ADMIN_KEY: SECRETS[0], SESSION_SECRET: SECRETS[1], WA_TOKEN: SECRETS[2], WA_APP_SECRET: SECRETS[3], WA_VERIFY_TOKEN: "vt", WA_PHONE_ID: "PID", AI_MODEL: "m",
+    AI: { run: async (_m, { messages }) => { ai.calls++; ai.last = messages; if (ai.err) throw ai.err; return { response: typeof ai.next === "function" ? ai.next(messages) : ai.next }; } },
+    ...over,
+  };
+  const cfg = { ...BASE, wa_phone_id: "PID", owner_phone: OWNER, ...cfgOver };
+  return { env, cfg, ai, sqlite, DB };
+}
+const wh = (from, text, id, extra = {}) => parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "PID" }, messages: [{ from, id, type: "text", text: { body: text }, ...extra }] } }] }] })[0];
+const whType = (from, type, id) => parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "PID" }, messages: [{ from, id, type, [type]: {} }] } }] }] })[0];
+const btn = (from, id, button) => parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "PID" }, messages: [{ from, id, type: "interactive", interactive: { button_reply: { id: button, title: "ok" } } }] } }] }] })[0];
+const J = (o) => JSON.stringify({ lang: "el", reply: "ok", action: "none", ...o });
+const slotAt = async (env, cfg, i = 0, min = 60) => tsToLocal((await brain.availability(env, cfg, min))[i], cfg.timezone);
+const active = (sqlite, client = "dental-sample") => sqlite.prepare(`SELECT * FROM bookings WHERE client=? AND status IN ('pending','confirmed')`).all(client);
+const textsTo = (to) => net.sent.filter((m) => m.to === to).map((m) => m.text?.body || m.interactive?.body?.text || "");
+const cookieOf = (cfg, token) => `vb_${cfg.id.replace(/\W/g, "_")}=${token}`;
+const bizReq = (cfg, token, path = "", init = {}) => new Request(`https://bot/b/${cfg.id}${path}`, { ...init, headers: { cookie: token ? cookieOf(cfg, token) : "", ...(init.headers || {}) } });
+const bizSession = (env, cfg) => auth.issue(env, auth.bizScope(cfg.id, "session"), 600);
+const sign = (raw, secret = SECRETS[3]) => "sha256=" + createHmac("sha256", secret).update(raw).digest("hex");
+
+
+let seq = 0;
+const nextId = () => "p2-" + ++seq;
+const PH = "35799111111", PH2 = "35799222222";
+const rows = (sqlite, q, ...a) => sqlite.prepare(q).all(...a);
+const bk = (sqlite, id) => sqlite.prepare("SELECT * FROM bookings WHERE id=?").get(id);
+const rep = (sqlite, newId) => sqlite.prepare("SELECT * FROM replacements WHERE new_id=?").get(newId);
+
+// Creates a CONFIRMED booking through the real flow (customer asks, owner approves; in auto mode it is confirmed at once).
+async function bookConfirmed(f, phone = PH, slotIdx = 0, minutes = 60) {
+  const { env, cfg, ai, sqlite } = f;
+  const before = new Set(rows(sqlite, "SELECT id FROM bookings").map((r) => r.id));
+  ai.next = J({ action: "book", slot: await slotAt(env, cfg, slotIdx, minutes), service: "cleaning", name: "Μαρία" });
+  await brain.onCustomer(env, cfg, wh(phone, "κλείσε", nextId()), "https://bot");
+  const b = rows(sqlite, "SELECT * FROM bookings").find((r) => !before.has(r.id));
+  if (b.status === "pending") await brain.onOwner(env, cfg, btn(OWNER, nextId(), `ok:${b.id}`), "https://bot");
+  assert.equal(bk(sqlite, b.id).status, "confirmed");
+  return b.id;
+}
+async function askReschedule(f, oldId, slotIdx, phone = PH, minutes = 60) {
+  const { env, cfg, ai, sqlite } = f;
+  const before = new Set(rows(sqlite, "SELECT id FROM bookings").map((r) => r.id));
+  ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, cfg, slotIdx, minutes), service: "cleaning", name: "Μαρία", reply: "Εντάξει." });
+  await brain.onCustomer(env, cfg, wh(phone, "αλλαγή ώρας", nextId()), "https://bot");
+  return rows(sqlite, "SELECT * FROM bookings").find((r) => !before.has(r.id))?.id;
+}
+const owner = (f, act, id) => brain.onOwner(f.env, f.cfg, btn(OWNER, nextId(), `${act}:${id}`), "https://bot");
+const lastTo = (to) => textsTo(to).at(-1) || "";
+
+// Calendar double: busy time is derived from the events that exist; creation/deletion can be made to fail.
+const withCalendar = (cfgOver = {}) => {
+  const f = fresh({ GOOGLE_SA_JSON: SA }, { gcal_id: "cal@x", ...cfgOver });
+  f.events = new Map();
+  f.mode = { create: "ok", del: "ok" };
+  net.google = async (url, opt) => {
+    if (url.includes("/freeBusy")) return Response.json({ calendars: { "cal@x": { busy: [...f.events.values()].map((e) => ({ start: e.start.dateTime, end: e.end.dateTime })) } } });
+    if (opt.method === "POST") {
+      if (f.mode.create === "fail") return new Response('{"error":{"message":"boom"}}', { status: 500 });
+      const body = JSON.parse(opt.body);
+      if (f.events.has(body.id)) return new Response("{}", { status: 409 });
+      f.events.set(body.id, body);
+      return Response.json({ id: body.id });
+    }
+    if (opt.method === "DELETE") {
+      if (f.mode.del === "fail") return new Response("{}", { status: 500 });
+      const id = decodeURIComponent(url.split("/").pop());
+      return f.events.delete(id) ? new Response(null, { status: 204 }) : new Response("{}", { status: 404 });
+    }
+    return Response.json({});
+  };
+  return f;
+};
+
+const tests = [];
+const test = (name, fn) => tests.push([name, fn]);
+let failed = 0;
+
+test("replacement APPROVED: the original is kept until approval, then swapped in one step", async () => {
+  const f = fresh(); const { sqlite } = f;
+  const oldId = await bookConfirmed(f);
+  const newId = await askReschedule(f, oldId, 6);
+  assert.ok(newId);
+  assert.equal(bk(sqlite, oldId).status, "confirmed", "original untouched while the request waits");
+  assert.equal(bk(sqlite, newId).status, "pending");
+  assert.equal(rep(sqlite, newId).status, "active");
+  assert.match(lastTo("35799111111"), /αίτημα αλλαγής|change request|запрос на перенос/i);
+  assert.ok(textsTo(OWNER).some((t) => /ΑΛΛΑΓΗΣ/.test(t)), "owner is told it is a CHANGE");
+  await owner(f, "ok", newId);
+  assert.equal(bk(sqlite, oldId).status, "cancelled");
+  assert.equal(bk(sqlite, newId).status, "confirmed");
+  assert.equal(rep(sqlite, newId).status, "done");
+  assert.match(lastTo(PH), /άλλαξε/);
+  assert.equal(active(sqlite).length, 1);
+});
+
+test("replacement REJECTED: the original stays, the customer is told so", async () => {
+  const f = fresh(); const { sqlite } = f;
+  const oldId = await bookConfirmed(f);
+  const newId = await askReschedule(f, oldId, 6);
+  await owner(f, "no", newId);
+  assert.equal(bk(sqlite, oldId).status, "confirmed");
+  assert.equal(bk(sqlite, newId).status, "rejected");
+  assert.equal(rep(sqlite, newId).status, "void");
+  assert.match(lastTo(PH), /ΠΑΡΑΜΕΝΕΙ/);
+  assert.equal(active(sqlite).length, 1);
+  await owner(f, "ok", newId); // a late approval of the rejected request does nothing
+  assert.equal(bk(sqlite, oldId).status, "confirmed");
+  assert.equal(bk(sqlite, newId).status, "rejected");
+  assert.match(lastTo(OWNER), /ήδη διεκπεραιωθεί/);
+});
+
+test("replacement EXPIRED: after 24h it is closed, the original stays, a late approval is refused", async () => {
+  const f = fresh(); const { env, cfg, sqlite } = f;
+  const oldId = await bookConfirmed(f);
+  const newId = await askReschedule(f, oldId, 6);
+  await brain.expireReplacements(env, [cfg]);
+  assert.equal(rep(sqlite, newId).status, "active", "not expired yet");
+  sqlite.prepare("UPDATE replacements SET ts=? WHERE new_id=?").run(Date.now() - 25 * 3600e3, newId);
+  await brain.expireReplacements(env, [cfg]);
+  assert.equal(bk(sqlite, oldId).status, "confirmed");
+  assert.equal(bk(sqlite, newId).status, "expired");
+  assert.equal(rep(sqlite, newId).status, "expired");
+  assert.match(lastTo(PH), /ΠΑΡΑΜΕΝΕΙ/);
+  await owner(f, "ok", newId);
+  assert.equal(bk(sqlite, oldId).status, "confirmed", "stale confirmation must not cancel the original");
+  assert.equal(bk(sqlite, newId).status, "expired");
+  const again = await brain.expireReplacements(env, [cfg]); // idempotent
+  assert.equal(textsTo(PH).filter((t) => /δεν επιβεβαιώθηκε εγκαίρως/.test(t)).length, 1);
+  void again;
+});
+
+test("customer EXPLICITLY cancels the original: the waiting replacement is cancelled too, approval is then refused", async () => {
+  const f = fresh(); const { sqlite } = f;
+  const oldId = await bookConfirmed(f);
+  const newId = await askReschedule(f, oldId, 6);
+  f.ai.next = J({ action: "cancel", booking_id: oldId, reply: "Ακυρώθηκε." });
+  await brain.onCustomer(f.env, f.cfg, wh(PH, "ακύρωση του αρχικού", nextId()), "https://bot");
+  assert.equal(bk(sqlite, oldId).status, "cancelled");
+  assert.equal(bk(sqlite, newId).status, "cancelled");
+  assert.equal(rep(sqlite, newId).status, "void");
+  assert.equal(active(sqlite).length, 0);
+  await owner(f, "ok", newId);
+  assert.equal(bk(sqlite, newId).status, "cancelled", "late approval must not resurrect it");
+});
+
+test("customer cancels the REPLACEMENT request itself: the original is untouched", async () => {
+  const f = fresh(); const { sqlite } = f;
+  const oldId = await bookConfirmed(f);
+  const newId = await askReschedule(f, oldId, 6);
+  f.ai.next = J({ action: "cancel", booking_id: newId, reply: "Ακυρώθηκε." });
+  await brain.onCustomer(f.env, f.cfg, wh(PH, "ακύρωση της αλλαγής", nextId()), "https://bot");
+  assert.equal(bk(sqlite, newId).status, "cancelled");
+  assert.equal(bk(sqlite, oldId).status, "confirmed");
+  assert.equal(rep(sqlite, newId).status, "void");
+});
+
+test("CONCURRENT replacement requests: at most one active request per original, the other customer message is told so", async () => {
+  const f = fresh(); const { env, cfg, ai, sqlite } = f;
+  const oldId = await bookConfirmed(f);
+  const slotA = await slotAt(env, cfg, 6), slotB = await slotAt(env, cfg, 8);
+  ai.next = (m) => J({ action: "reschedule", booking_id: oldId, slot: /A-MSG/.test(JSON.stringify(m.at(-1))) ? slotA : slotB, service: "cleaning", name: "Μαρία", reply: "Εντάξει." });
+  await Promise.all([
+    brain.onCustomer(env, cfg, wh(PH, "A-MSG αλλαγή", nextId()), "https://bot"),
+    brain.onCustomer(env, cfg, wh(PH, "B-MSG αλλαγή", nextId()), "https://bot"),
+  ]);
+  assert.equal(rows(sqlite, "SELECT * FROM replacements WHERE old_id=? AND status='active'", oldId).length, 1);
+  assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE status='pending'").length, 1, "no orphan pending replacement");
+  assert.equal(bk(sqlite, oldId).status, "confirmed");
+  assert.ok(textsTo(PH).some((t) => /ήδη αίτημα αλλαγής/.test(t)));
+  // database-level: the unique index refuses a second active request
+  assert.equal(await db.openReplacement(env.DB, { newId: "zz", oldId, client: cfg.id, phone: PH }), false);
+});
+
+test("CONCURRENT cancellation and confirmation: never ends with the customer losing both appointments by accident", async () => {
+  for (const order of ["cancel-first", "confirm-first"]) {
+    const f = fresh(); const { env, cfg, sqlite } = f;
+    const oldId = await bookConfirmed(f);
+    const newId = await askReschedule(f, oldId, 6);
+    const doCancel = () => brain.cancel(env, cfg, bk(sqlite, oldId), "customer");
+    const doConfirm = () => brain.confirm(env, cfg, bk(sqlite, newId));
+    const [a, b] = await Promise.all(order === "cancel-first" ? [doCancel(), doConfirm()] : [doConfirm(), doCancel()].reverse());
+    const o = bk(sqlite, oldId).status, n = bk(sqlite, newId).status;
+    const ok = (o === "cancelled" && n === "cancelled") /* customer's explicit cancel won */ || (o === "cancelled" && n === "confirmed") /* swap won */;
+    assert.ok(ok, `${order}: inconsistent final state old=${o} new=${n}`);
+    assert.notEqual(`${o}/${n}`, "cancelled/pending");
+    assert.notEqual(`${o}/${n}`, "cancelled/rejected");
+    assert.equal(rep(sqlite, newId).status === "active", false);
+    assert.ok(active(sqlite).length <= 1);
+    void a; void b;
+  }
+  // and the owner rejecting while the customer cancels the original: never both gone with a "rejected" replacement left behind
+  const f = fresh(); const { env, cfg, sqlite } = f;
+  const oldId = await bookConfirmed(f);
+  const newId = await askReschedule(f, oldId, 6);
+  await Promise.all([brain.reject(env, cfg, bk(sqlite, newId)), brain.cancel(env, cfg, bk(sqlite, oldId), "customer")]);
+  assert.equal(rep(sqlite, newId).status === "active", false);
+  assert.equal(bk(sqlite, newId).status === "pending", false, "no request left hanging");
+});
+
+test("DUPLICATE owner confirmation (double tap / concurrent): one swap, one message", async () => {
+  const f = fresh(); const { env, cfg, sqlite } = f;
+  const oldId = await bookConfirmed(f);
+  const newId = await askReschedule(f, oldId, 6);
+  const r = await Promise.all([brain.confirm(env, cfg, bk(sqlite, newId)), brain.confirm(env, cfg, bk(sqlite, newId)), brain.confirm(env, cfg, bk(sqlite, newId))]);
+  assert.equal(r.filter((x) => x.done).length, 1);
+  assert.equal(textsTo(PH).filter((t) => /άλλαξε/.test(t)).length, 1);
+  assert.equal(active(sqlite).length, 1);
+  assert.equal(bk(sqlite, oldId).status, "cancelled");
+  await owner(f, "ok", newId); // a later extra tap
+  assert.equal(textsTo(PH).filter((t) => /άλλαξε/.test(t)).length, 1);
+});
+
+test("OVERLAP with the original: allowed (only the original is excluded); overlap with ANOTHER customer: refused", async () => {
+  const f = fresh(); const { env, cfg, sqlite } = f;
+  const oldId = await bookConfirmed(f, PH, 0);
+  const old = bk(sqlite, oldId);
+  const without = new Set(await brain.availability(env, cfg, 60));
+  const withEx = await brain.availability(env, cfg, 60, old);
+  const overlapSlot = withEx.find((t) => t !== old.start && t < old.end && t + 3600e3 > old.start);
+  assert.ok(overlapSlot, "a slot overlapping the original exists once it is excluded");
+  assert.equal(without.has(overlapSlot), false, "without exclusion it is blocked");
+  // request the overlapping slot
+  f.ai.next = J({ action: "reschedule", booking_id: oldId, slot: tsToLocal(overlapSlot, cfg.timezone), service: "cleaning", name: "Μαρία" });
+  await brain.onCustomer(env, cfg, wh(PH, "λίγο αργότερα", nextId()), "https://bot");
+  const nu = rows(sqlite, "SELECT * FROM bookings WHERE status='pending'")[0];
+  assert.ok(nu, "overlapping replacement accepted"); assert.equal(nu.start, overlapSlot);
+  await owner(f, "ok", nu.id);
+  assert.equal(bk(sqlite, oldId).status, "cancelled"); assert.equal(bk(sqlite, nu.id).status, "confirmed");
+  // another customer's appointment still blocks
+  const otherId = await bookConfirmed(f, PH2, 10);
+  const other = bk(sqlite, otherId);
+  const mine = await bookConfirmed(f, "35799333333", 14);
+  const clash = tsToLocal(other.start, cfg.timezone);
+  f.ai.next = J({ action: "reschedule", booking_id: mine, slot: clash, service: "cleaning", name: "Μαρία" });
+  await brain.onCustomer(env, cfg, wh("35799333333", "στην ίδια ώρα", nextId()), "https://bot");
+  assert.equal(bk(sqlite, mine).status, "confirmed", "original untouched");
+  assert.equal(rows(sqlite, "SELECT * FROM replacements WHERE old_id=?", mine).filter((r) => r.status === "active").length, 0, "failed request must not leave an active request");
+  assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE start=? AND status IN ('pending','confirmed')", other.start).length, 1);
+  assert.match(lastTo("35799333333"), /δεν είναι πλέον ελεύθερη/);
+  // a request that failed must not block a new valid one
+  assert.ok(await askReschedule(f, mine, 20, "35799333333"));
+});
+
+test("AUTO mode: the swap is immediate and atomic; the original is cancelled only because the new one is confirmed", async () => {
+  const f = fresh({}, { confirm_mode: "auto" }); const { sqlite } = f;
+  const oldId = await bookConfirmed(f);
+  const newId = await askReschedule(f, oldId, 6);
+  assert.equal(bk(sqlite, oldId).status, "cancelled");
+  assert.equal(bk(sqlite, newId).status, "confirmed");
+  assert.equal(rep(sqlite, newId).status, "done");
+  assert.equal(active(sqlite).length, 1);
+  assert.match(lastTo(PH), /άλλαξε|Εντάξει/);
+});
+
+test("Google Calendar: creation fails on approval, deletion fails too: states stay correct and retries never duplicate", async () => {
+  const f = withCalendar({ confirm_mode: "owner" }); const { env, cfg, sqlite, events } = f;
+  const oldId = await bookConfirmed(f);
+  assert.equal(events.size, 1);
+  const oldEvent = bk(sqlite, oldId).gcal_id; assert.ok(oldEvent);
+  const newId = await askReschedule(f, oldId, 6);
+  assert.equal(events.size, 1, "no calendar change before approval");
+  f.mode.create = "fail"; f.mode.del = "fail";
+  await owner(f, "ok", newId);
+  assert.equal(bk(sqlite, newId).status, "confirmed");
+  assert.equal(bk(sqlite, newId).gcal_id, null);
+  assert.equal(bk(sqlite, oldId).status, "cancelled");
+  assert.equal(bk(sqlite, oldId).gcal_id, oldEvent, "old event id kept so the delete can be retried");
+  assert.ok(textsTo(OWNER).some((t) => /Google Calendar δεν ενημερώθηκε/.test(t)));
+  assert.match(lastTo(PH), /άλλαξε/, "customer still gets a normal answer");
+  f.mode.create = "ok"; f.mode.del = "ok";
+  await brain.retryCalendar(env, [cfg]);
+  await brain.retryCalendar(env, [cfg]); // twice: still no duplicates
+  assert.equal(bk(sqlite, newId).gcal_id, gcal.eventId(newId));
+  assert.equal(bk(sqlite, oldId).gcal_id, null);
+  assert.deepEqual([...events.keys()], [gcal.eventId(newId)], "exactly one event: the new one");
+});
+
+test("Google Calendar: the original's own event does not block its replacement, and a rejected request leaves the calendar alone", async () => {
+  const f = withCalendar({ confirm_mode: "owner" }); const { env, cfg, sqlite, events } = f;
+  const oldId = await bookConfirmed(f);
+  const old = bk(sqlite, oldId);
+  const noEx = await brain.availability(env, cfg, 60);
+  const ex = await brain.availability(env, cfg, 60, old);
+  assert.ok(!noEx.includes(old.start) && ex.includes(old.start), "own event excluded only when moving this booking");
+  const newId = await askReschedule(f, oldId, 6);
+  await owner(f, "no", newId);
+  assert.deepEqual([...events.keys()], [old.gcal_id]);
+  assert.equal(bk(sqlite, oldId).status, "confirmed");
+});
+
+test("Google Calendar: deleting an event that is already gone counts as success", async () => {
+  const f = withCalendar({ confirm_mode: "auto" }); const { sqlite, events } = f;
+  const oldId = await bookConfirmed(f);
+  events.clear();
+  const newId = await askReschedule(f, oldId, 6);
+  assert.equal(bk(sqlite, oldId).status, "cancelled");
+  assert.equal(bk(sqlite, oldId).gcal_id, null);
+  assert.equal(bk(sqlite, newId).status, "confirmed");
+});
+
+test("CROSS-TENANT: another business or another customer cannot create, approve, reject or void a replacement", async () => {
+  const f = fresh(); const { env, ai, sqlite } = f;
+  const A = { ...BASE, id: "clinic-a", wa_phone_id: "PID", owner_phone: "35799000001" };
+  const B = { ...BASE, id: "clinic-b", wa_phone_id: "PID", owner_phone: "35799000002" };
+  ai.next = J({ action: "book", slot: await slotAt(env, A), service: "cleaning", name: "Μαρία" });
+  await brain.onCustomer(env, A, wh(PH, "κλείσε", nextId()), "https://bot");
+  const oldId = rows(sqlite, "SELECT * FROM bookings WHERE client='clinic-a'")[0].id;
+  await brain.onOwner(env, A, btn("35799000001", nextId(), `ok:${oldId}`), "https://bot");
+  assert.equal(bk(sqlite, oldId).status, "confirmed");
+  // same phone writes to business B and names A's booking id
+  ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, B, 6), service: "cleaning", name: "Μαρία" });
+  await brain.onCustomer(env, B, wh(PH, "αλλαγή", nextId()), "https://bot");
+  assert.equal(rows(sqlite, "SELECT * FROM replacements").length, 0);
+  assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE client='clinic-b'").length, 0);
+  // a different customer of A cannot move PH's booking
+  ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, A, 6), service: "cleaning", name: "x" });
+  await brain.onCustomer(env, A, wh(PH2, "αλλαγή", nextId()), "https://bot");
+  assert.equal(rows(sqlite, "SELECT * FROM replacements").length, 0);
+  // db level
+  assert.equal(await db.openReplacement(env.DB, { newId: "n1", oldId, client: "clinic-b", phone: PH }), false);
+  assert.equal(await db.openReplacement(env.DB, { newId: "n2", oldId, client: "clinic-a", phone: PH2 }), false);
+  // a real request in A cannot be decided by B's owner
+  const newId = await (async () => { ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, A, 6), service: "cleaning", name: "Μαρία" }); await brain.onCustomer(env, A, wh(PH, "αλλαγή", nextId()), "https://bot"); return rows(sqlite, "SELECT * FROM replacements")[0].new_id; })();
+  await brain.onOwner(env, B, btn("35799000002", nextId(), `ok:${newId}`), "https://bot");
+  await brain.onOwner(env, B, btn("35799000002", nextId(), `no:${newId}`), "https://bot");
+  assert.equal(rep(sqlite, newId).status, "active");
+  assert.equal(bk(sqlite, oldId).status, "confirmed");
+  assert.equal(bk(sqlite, newId).status, "pending");
+  assert.equal((await brain.confirm(env, B, bk(sqlite, newId))).done, false, "even called directly with the wrong business");
+  assert.equal((await brain.reject(env, B, bk(sqlite, newId))).done, false);
+  assert.equal(rep(sqlite, newId).status, "active");
+  assert.equal(rows(sqlite, "SELECT * FROM replacements").length, 1);
+});
+
+test("a reschedule of a cancelled / unknown booking never creates anything; owner page marks pending change requests", async () => {
+  const f = fresh(); const { env, cfg, sqlite } = f;
+  const oldId = await bookConfirmed(f);
+  const newId = await askReschedule(f, oldId, 6);
+  const sess = await auth.issue(env, auth.bizScope(cfg.id, "session"), 600);
+  const html = await (await business(bizReq(cfg, sess), env, cfg, new URL(`https://bot/b/${cfg.id}`))).text();
+  assert.match(html, /Αίτημα αλλαγής/);
+  await brain.cancel(env, cfg, bk(sqlite, oldId), "business");
+  const before = rows(sqlite, "SELECT * FROM bookings").length;
+  f.ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, cfg, 9), service: "cleaning", name: "Μαρία" });
+  await brain.onCustomer(env, cfg, wh(PH, "ξανά", nextId()), "https://bot");
+  assert.equal(rows(sqlite, "SELECT * FROM bookings").length, before);
+  void newId;
+});
+
+
+const only = process.env.ONLY ? new RegExp(process.env.ONLY) : null; // e.g. ONLY=APPROVED node test/p002.mjs
+for (const [name, fn] of tests.filter(([n]) => !only || only.test(n))) {
+  try { await fn(); process.stdout.write(`  ✓ ${name}\n`); }
+  catch (e) { failed++; process.stdout.write(`  ✗ ${name}\n    ${String(e.stack || e).split("\n").slice(0, 7).join("\n    ")}\n`); }
+}
+process.stdout.write(`\nP0-02 tests: ${tests.length - failed}/${tests.length} passed\n`);
+process.exit(failed ? 1 : 0);

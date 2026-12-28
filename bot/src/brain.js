@@ -13,6 +13,12 @@ const T = {
   cancelled: { el: "Το ραντεβού σας ακυρώθηκε:", en: "Your appointment was cancelled:", ru: "Ваша запись отменена:" },
   taken: { el: "Αυτή η ώρα δεν είναι πλέον ελεύθερη. Ελεύθερες ώρες:", en: "That time is no longer free. Free times:", ru: "Это время уже занято. Свободное время:" },
   error: { el: "Συγγνώμη, υπάρχει τεχνικό πρόβλημα. Θα σας απαντήσει σύντομα κάποιος από την επιχείρηση.", en: "Sorry, there is a technical problem. Someone from the business will reply shortly.", ru: "Извините, техническая проблема. Сотрудник скоро вам ответит." },
+  moved: { el: "✅ Το ραντεβού σας άλλαξε. Νέα ώρα:", en: "✅ Your appointment was changed. New time:", ru: "✅ Ваша запись перенесена. Новое время:" },
+  keepOld: { el: "Η αλλαγή δεν έγινε. Το αρχικό σας ραντεβού ΠΑΡΑΜΕΝΕΙ:", en: "The change was not made. Your original appointment STAYS:", ru: "Перенос не выполнен. Ваша исходная запись СОХРАНЯЕТСЯ:" },
+  keepOldExpired: { el: "Η αλλαγή δεν επιβεβαιώθηκε εγκαίρως και ακυρώθηκε. Το αρχικό σας ραντεβού ΠΑΡΑΜΕΝΕΙ:", en: "The change was not confirmed in time and was cancelled. Your original appointment STAYS:", ru: "Перенос не был вовремя подтверждён и отменён. Ваша исходная запись СОХРАНЯЕТСЯ:" },
+  changePending: { el: "Το αίτημα αλλαγής στάλθηκε. Το αρχικό σας ραντεβού παραμένει μέχρι να επιβεβαιωθεί η νέα ώρα.", en: "Your change request was sent. Your original appointment stays until the new time is confirmed.", ru: "Запрос на перенос отправлен. Исходная запись сохраняется, пока новое время не подтверждено." },
+  changeOpen: { el: "Έχετε ήδη αίτημα αλλαγής σε αναμονή για αυτό το ραντεβού. Θα σας ενημερώσουμε μόλις απαντήσει η επιχείρηση.", en: "You already have a change request waiting for this appointment. We will tell you as soon as the business replies.", ru: "У вас уже есть запрос на перенос этой записи. Мы сообщим, как только бизнес ответит." },
+  stale: { el: "Η κατάσταση του ραντεβού μόλις άλλαξε. Παρακαλώ ελέγξτε τα ραντεβού σας και ξαναδοκιμάστε.", en: "The appointment status has just changed. Please check your appointments and try again.", ru: "Статус записи только что изменился. Проверьте свои записи и попробуйте снова." },
   nobooking: { el: "Δεν βρήκα το ραντεβού που αναφέρετε. Θα σας απαντήσει κάποιος από την επιχείρηση.", en: "I could not find that appointment. Someone from the business will reply to you.", ru: "Я не нашёл эту запись. Сотрудник вам ответит." },
   slow: { el: "Λάβαμε πολλά μηνύματα σε λίγη ώρα. Παρακαλώ δοκιμάστε ξανά σε λίγα λεπτά.", en: "We received many messages in a short time. Please try again in a few minutes.", ru: "Мы получили слишком много сообщений. Пожалуйста, попробуйте снова через несколько минут." },
   media: {
@@ -102,18 +108,19 @@ export async function onCustomer(env, cfg, msg, origin) {
       reply = pick(T.nobooking, L); // never let the model claim a move that did not happen
       await handoff(env, cfg, phone, msg.text, origin);
     } else {
-      // Book the new slot first; the old one is cancelled only if that worked.
-      const r = await requestBooking(env, cfg, phone, { ...out, service: out.service || old.service, name: out.name || old.name, reason: out.reason || old.reason }, L, contact, origin);
-      if (!r.ok) reply = `${pick(T.taken, L)}\n${slotsForCustomer(r.slots || slots, cfg.timezone, L)}`;
-      else {
-        await cancel(env, cfg, old, "silent");
-        if (r.pending) reply = `${reply ? reply + "\n\n" : ""}${pick(T.pending, L)}`;
-      }
+      // The original stays untouched. A replacement is requested and swaps in ONLY when it is confirmed.
+      const r = await requestBooking(env, cfg, phone, { ...out, service: out.service || old.service, name: out.name || old.name, reason: out.reason || old.reason }, L, contact, origin, old);
+      if (r.open) reply = pick(T.changeOpen, L);
+      else if (!r.ok) reply = `${pick(T.taken, L)}\n${slotsForCustomer(r.slots || slots, cfg.timezone, L)}`;
+      else if (r.pending) reply = `${reply ? reply + "\n\n" : ""}${pick(T.changePending, L)}`;
+      else if (!r.swapped) reply = pick(T.stale, L); // lost a race: nothing was cancelled
     }
   } else if (action === "cancel" && out.booking_id) {
     const b = await db.getBooking(DB, out.booking_id);
-    if (b && b.phone === phone && b.client === cfg.id) await cancel(env, cfg, b, "customer");
-    else {
+    if (b && b.phone === phone && b.client === cfg.id) {
+      const res = await cancel(env, cfg, b, "customer");
+      if (!res.done) reply = pick(T.stale, L); // already changed by someone else: do not claim a cancellation
+    } else {
       reply = pick(T.nobooking, L); // invalid / foreign booking id: do not confirm a cancellation that did not happen
       await handoff(env, cfg, phone, msg.text, origin);
     }
@@ -150,10 +157,18 @@ function toChat(rows) {
 }
 
 // Free slots for the next booking_days (calendar + our own pending/confirmed bookings).
-export async function availability(env, cfg, minutes) {
+// `exclude` = the customer's own booking being moved: it must not block its own replacement
+// (neither our row nor its Google Calendar event). Every other booking still blocks.
+export async function availability(env, cfg, minutes, exclude = null) {
   const from = Date.now(), to = from + ((cfg.booking_days || 14) + 1) * 864e5;
-  const busy = (await db.activeBookings(env.DB, cfg.id, from, to)).map((b) => ({ start: b.start, end: b.end }));
-  if (gcal.enabled(env, cfg)) busy.push(...(await gcal.busy(env, cfg, from, to)));
+  const busy = (await db.activeBookings(env.DB, cfg.id, from, to)).filter((b) => b.id !== exclude?.id).map((b) => ({ start: b.start, end: b.end }));
+  if (gcal.enabled(env, cfg)) {
+    let skip = !!(exclude && exclude.gcal_id); // drop exactly one calendar block: the old booking's own event
+    for (const x of await gcal.busy(env, cfg, from, to)) {
+      if (skip && x.start === exclude.start && x.end === exclude.end) { skip = false; continue; }
+      busy.push(x);
+    }
+  }
   return freeSlots(cfg, busy, from, minutes || cfg.slot_minutes);
 }
 
@@ -219,26 +234,39 @@ export async function deliver(env, cfg, { to, kind, ref, text, buttons }) {
 }
 
 // ---------- booking actions ----------
-async function requestBooking(env, cfg, phone, out, lang, contact, origin) {
+// `replaces` = the customer's existing booking this one is meant to replace (reschedule).
+async function requestBooking(env, cfg, phone, out, lang, contact, origin, replaces = null) {
   const service = cfg.services.find((s) => s.id === out.service) || cfg.services[0];
   const start = localToTs(out.slot, cfg.timezone);
-  const slots = await availability(env, cfg, service.minutes);
+  const slots = await availability(env, cfg, service.minutes, replaces);
   if (!start || !slots.includes(start)) return { ok: false, slots };
   const name = String(out.name || contact.name || "").slice(0, 60);
   if (name) await db.upsertContact(env.DB, cfg.id, phone, { name });
   const b = {
     id: crypto.randomUUID().slice(0, 8), client: cfg.id, phone, name, service: service.id,
     reason: String(out.reason || "").split(/\s+/).slice(0, 5).join(" ").slice(0, 60), start, end: start + service.minutes * 60e3,
-    status: cfg.confirm_mode === "owner" ? "pending" : "confirmed",
+    // a replacement is ALWAYS created pending: it becomes confirmed only through the atomic swap
+    status: replaces ? "pending" : cfg.confirm_mode === "owner" ? "pending" : "confirmed",
   };
-  // The database decides who gets the slot: one atomic insert that fails if anything overlaps.
-  if (!(await db.addBooking(env.DB, b))) return { ok: false, slots: await availability(env, cfg, service.minutes).catch(() => slots) };
+  if (replaces && !(await db.openReplacement(env.DB, { newId: b.id, oldId: replaces.id, client: cfg.id, phone }))) {
+    return { ok: false, open: true }; // a request for this appointment is already waiting (or the original is gone)
+  }
+  // The database decides who gets the slot: one atomic insert that fails if anything else overlaps.
+  if (!(await db.addBooking(env.DB, b, replaces?.id ?? null))) {
+    if (replaces) await db.claimReplacement(env.DB, b.id, "void");
+    return { ok: false, slots: await availability(env, cfg, service.minutes, replaces).catch(() => slots) };
+  }
+  if (replaces && cfg.confirm_mode !== "owner") { // automatic mode: swap immediately
+    const r = await confirmReplacement(env, cfg, b);
+    return { ok: true, pending: false, swapped: r.done, booking: b };
+  }
   let calendar = true;
   if (b.status === "confirmed") calendar = await syncEvent(env, cfg, b);
   const when = human(b.start, cfg.timezone, "el");
   const warn = calendar ? "" : "\n⚠️ Δεν γράφτηκε στο Google Calendar. Θα ξαναδοκιμάσει αυτόματα. Αν δεν εμφανιστεί, προσθέστε το χειροκίνητα.";
   if (b.status === "pending") {
-    await notifyOwner(env, cfg, `🗓 Νέο αίτημα ραντεβού\n${name} (+${phone})\n${pick(service.name, "el")}\n${when}${b.reason ? `\nΛόγος: ${b.reason}` : ""}`,
+    const head = replaces ? `🔁 Αίτημα ΑΛΛΑΓΗΣ ραντεβού (το αρχικό ${human(replaces.start, cfg.timezone, "el")} παραμένει μέχρι να επιβεβαιώσετε)` : "🗓 Νέο αίτημα ραντεβού";
+    await notifyOwner(env, cfg, `${head}\n${name} (+${phone})\n${pick(service.name, "el")}\n${when}${b.reason ? `\nΛόγος: ${b.reason}` : ""}`,
       [{ id: `ok:${b.id}`, title: "✅ Επιβεβαίωση" }, { id: `no:${b.id}`, title: "❌ Απόρριψη" }], origin, b.id);
   } else {
     await notifyOwner(env, cfg, `✅ Νέο ραντεβού: ${name} (+${phone}), ${pick(service.name, "el")}, ${when}${warn}`, null, origin, b.id);
@@ -263,23 +291,76 @@ async function syncEvent(env, cfg, b) {
   }
 }
 
+// Deletes the Google Calendar event of a booking that no longer exists. On success the stored event id is cleared;
+// on failure it stays, and the hourly job retries (deleting an already-deleted event counts as success).
+async function dropEvent(env, cfg, b) {
+  if (!b?.gcal_id || !gcal.enabled(env, cfg)) return true;
+  try {
+    await gcal.deleteEvent(env, cfg, b.gcal_id);
+    await db.setBooking(env.DB, b.id, { gcal_id: null });
+    return true;
+  } catch (e) {
+    console.log("calendar delete failed", b.id, e.message);
+    return false;
+  }
+}
+
 // confirm / reject / cancel return { done, notified }: done = the status changed now; notified = the customer's
 // WhatsApp message was accepted by Meta. (done:false = someone else already handled it.)
 export async function confirm(env, cfg, b) {
+  if (b.client !== cfg.id) return { done: false }; // never act on another business's booking
+  const rep = await db.replacementForNew(env.DB, b.id);
+  if (rep?.client === cfg.id && rep.status !== "done") return confirmReplacement(env, cfg, b);
   if (!(await db.moveBooking(env.DB, b.id, ["pending"], "confirmed"))) return { done: false };
   const calendar = await syncEvent(env, cfg, b);
   const notified = await tellCustomer(env, cfg, b, "confirmed");
   return { done: true, notified, calendar };
 }
 
+// Approve a reschedule: ONE transaction cancels the original and confirms the replacement, or does nothing.
+async function confirmReplacement(env, cfg, b) {
+  const rep = await db.replacementForNew(env.DB, b.id);
+  const f = await db.finalizeReplacement(env.DB, b.id);
+  if (!f.ok) return { done: false };
+  const old = await db.getBooking(env.DB, rep.old_id);
+  const nu = await db.getBooking(env.DB, b.id);
+  const calendar = await syncEvent(env, cfg, nu);
+  const cleaned = await dropEvent(env, cfg, old);
+  const notified = await tellCustomer(env, cfg, nu, "moved");
+  if (!calendar || !cleaned) await notifyOwner(env, cfg, `⚠️ Η αλλαγή ραντεβού για +${b.phone} έγινε, αλλά το Google Calendar δεν ενημερώθηκε πλήρως. Θα ξαναδοκιμάσει αυτόματα.`, null, null, b.id);
+  return { done: true, notified, calendar: calendar && cleaned };
+}
+
 export async function reject(env, cfg, b) {
+  if (b.client !== cfg.id) return { done: false }; // never act on another business's booking
+  const rep = await db.replacementForNew(env.DB, b.id);
+  if (rep?.client === cfg.id) {
+    // claim first: approve / cancel / expiry can no longer act on this request
+    if (!(await db.claimReplacement(env.DB, b.id, "void"))) return { done: false };
+    if (!(await db.moveBooking(env.DB, b.id, ["pending"], "rejected"))) return { done: false };
+    await dropEvent(env, cfg, b);
+    return { done: true, notified: await tellCustomer(env, cfg, b, "keepOld", await db.getBooking(env.DB, rep.old_id)) };
+  }
   if (!(await db.moveBooking(env.DB, b.id, ["pending"], "rejected"))) return { done: false };
   return { done: true, notified: await tellCustomer(env, cfg, b, "rejected") };
 }
 
 export async function cancel(env, cfg, b, by) {
+  if (b.client !== cfg.id) return { done: false }; // never act on another business's booking
+  // (1) b is a waiting replacement: end the request first; the ORIGINAL is never touched.
+  const own = await db.replacementForNew(env.DB, b.id);
+  if (own?.client === cfg.id && own.status === "active" && !(await db.claimReplacement(env.DB, b.id, "void"))) return { done: false };
+  // (2) the customer explicitly cancels an original that has a waiting replacement: cancel that request too.
+  if (by === "customer") {
+    const waiting = await db.activeReplacementForOld(env.DB, cfg.id, b.id);
+    if (waiting && (await db.claimReplacement(env.DB, waiting.new_id, "void"))) {
+      if (await db.moveBooking(env.DB, waiting.new_id, ["pending"], "cancelled")) {
+        await notifyOwner(env, cfg, `❌ Ακυρώθηκε και το αίτημα αλλαγής ραντεβού του +${b.phone} (ο πελάτης ακύρωσε το αρχικό).`, null, null, waiting.new_id);
+      }
+    }
+  }
   if (!(await db.moveBooking(env.DB, b.id, ["pending", "confirmed"], "cancelled"))) return { done: false };
-  if (b.gcal_id && gcal.enabled(env, cfg)) await gcal.deleteEvent(env, cfg, b.gcal_id).catch((e) => console.log("calendar delete failed", e.message));
+  await dropEvent(env, cfg, b);
   if (by === "silent") return { done: true, notified: true };
   if (by === "customer") {
     await notifyOwner(env, cfg, `❌ Ακύρωση από πελάτη: ${b.name} (+${b.phone}), ${human(b.start, cfg.timezone, "el")}`, null, null, b.id);
@@ -288,11 +369,25 @@ export async function cancel(env, cfg, b, by) {
   return { done: true, notified: await tellCustomer(env, cfg, b, "cancelled") };
 }
 
-async function tellCustomer(env, cfg, b, kind) {
+// Hourly: requests nobody answered in time are closed; the original appointment simply stays.
+export async function expireReplacements(env, clients) {
+  for (const rep of await db.staleReplacements(env.DB, Date.now() - 24 * 3600e3)) {
+    const cfg = clients.find((c) => c.id === rep.client);
+    if (!cfg) continue;
+    if (!(await db.claimReplacement(env.DB, rep.new_id, "expired"))) continue;
+    const nu = await db.getBooking(env.DB, rep.new_id);
+    if (!(await db.moveBooking(env.DB, rep.new_id, ["pending"], "expired"))) continue;
+    await dropEvent(env, cfg, nu);
+    await tellCustomer(env, cfg, nu, "keepOldExpired", await db.getBooking(env.DB, rep.old_id));
+  }
+}
+
+async function tellCustomer(env, cfg, b, kind, original = null) {
   const c = await db.getContact(env.DB, cfg.id, b.phone);
   const lang = c?.lang || "el";
-  const svc = pick(cfg.services.find((s) => s.id === b.service)?.name, lang);
-  const text = kind === "rejected" ? pick(T.rejected, lang) : `${pick(T[kind], lang)}\n${svc}, ${human(b.start, cfg.timezone, lang)}\n${pick(cfg.name, lang)}, ${cfg.address}`;
+  const shown = original || b; // keepOld messages talk about the ORIGINAL appointment that stays
+  const svc = pick(cfg.services.find((s) => s.id === shown.service)?.name, lang);
+  const text = kind === "rejected" ? pick(T.rejected, lang) : `${pick(T[kind], lang)}\n${svc}, ${human(shown.start, cfg.timezone, lang)}\n${pick(cfg.name, lang)}, ${cfg.address}`;
   const r = await deliver(env, cfg, { to: b.phone, kind: `booking_${kind}`, ref: b.id, text });
   await db.logMessage(env.DB, cfg.id, b.phone, r.ok ? "bot" : "system", r.ok ? text : `NOT SENT (${r.windowClosed ? "24h window closed" : "error"}): ${text}`, r.ok ? r.id : null);
   return r.ok;
@@ -338,6 +433,7 @@ export async function onOwner(env, cfg, msg, origin) {
 // ---------- hourly job ----------
 export async function hourly(env, clients) {
   await db.purge(env.DB, Number(env.RETENTION_DAYS || 30));
+  await expireReplacements(env, clients);
   await retryCalendar(env, clients);
   if (env.REMINDERS_ENABLED !== "true") return;
   const from = Date.now() + 20 * 3600e3, to = Date.now() + 28 * 3600e3;
@@ -357,5 +453,6 @@ export async function retryCalendar(env, clients) {
   for (const cfg of clients) {
     if (!gcal.enabled(env, cfg)) continue;
     for (const b of await db.unsyncedBookings(env.DB, cfg.id)) await syncEvent(env, cfg, b);
+    for (const b of await db.undeletedEvents(env.DB, cfg.id)) await dropEvent(env, cfg, b); // events of cancelled bookings
   }
 }

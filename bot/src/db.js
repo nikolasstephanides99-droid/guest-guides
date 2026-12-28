@@ -12,6 +12,11 @@ export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, client TEXT, phone TEXT, kind TEXT, ref TEXT, wa_id TEXT, status TEXT, error TEXT, ts INTEGER)`,
   `CREATE INDEX IF NOT EXISTS deliveries_wa ON deliveries (wa_id)`,
   `CREATE INDEX IF NOT EXISTS deliveries_cr ON deliveries (client, ref)`,
+  // Reschedule requests: the NEW booking (new_id) replaces the OLD one (old_id) only when approved.
+  // status: active (waiting) | done (approved, swapped) | void (rejected/cancelled/lost a race) | expired
+  `CREATE TABLE IF NOT EXISTS replacements (new_id TEXT PRIMARY KEY, old_id TEXT NOT NULL, client TEXT NOT NULL, phone TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', ts INTEGER)`,
+  // At most ONE waiting replacement request per original booking (enforced by the database).
+  `CREATE UNIQUE INDEX IF NOT EXISTS replacements_one_active ON replacements (old_id) WHERE status='active'`,
   // Fixed-window counters for rate limiting.
   `CREATE TABLE IF NOT EXISTS rate (k TEXT, w INTEGER, n INTEGER NOT NULL DEFAULT 0, ts INTEGER, PRIMARY KEY (k, w))`,
 ];
@@ -58,12 +63,13 @@ export async function upsertContact(db, client, phone, fields) {
 
 // Atomic: one statement inserts the booking only if no pending/confirmed booking of this client overlaps it.
 // Returns false when the slot is already taken (two customers racing for the same time: exactly one wins).
-export async function addBooking(db, b) {
+// excludeId: the customer's own booking that this one replaces; it must not block its own replacement.
+export async function addBooking(db, b, excludeId = null) {
   const r = await db
     .prepare(`INSERT INTO bookings (id, client, phone, name, service, reason, start, end, status, gcal_id, created)
       SELECT ?,?,?,?,?,?,?,?,?,?,?
-      WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE client=? AND status IN ('pending','confirmed') AND start<? AND end>?)`)
-    .bind(b.id, b.client, b.phone, b.name, b.service, b.reason, b.start, b.end, b.status, b.gcal_id || null, now(), b.client, b.end, b.start)
+      WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE client=? AND status IN ('pending','confirmed') AND start<? AND end>? AND id IS NOT ?)`)
+    .bind(b.id, b.client, b.phone, b.name, b.service, b.reason, b.start, b.end, b.status, b.gcal_id || null, now(), b.client, b.end, b.start, excludeId)
     .run();
   return r.meta.changes > 0;
 }
@@ -76,6 +82,77 @@ export async function moveBooking(db, id, from, to, fields = {}) {
     .bind(to, ...keys.map((k) => fields[k]), id, ...from)
     .run();
   return r.meta.changes > 0;
+}
+
+// ---------- safe rescheduling ----------
+// Opens a replacement request only if the original is active and belongs to THIS client and phone.
+// The unique index makes a second concurrent request fail. Returns false if refused.
+export async function openReplacement(db, { newId, oldId, client, phone }) {
+  try {
+    const r = await db
+      .prepare(`INSERT INTO replacements (new_id, old_id, client, phone, status, ts)
+        SELECT ?,?,?,?, 'active', ? WHERE EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND phone=? AND status IN ('pending','confirmed'))`)
+      .bind(newId, oldId, client, phone, now(), oldId, client, phone)
+      .run();
+    return r.meta.changes > 0;
+  } catch (e) {
+    if (/UNIQUE|constraint/i.test(String(e.message))) return false;
+    throw e;
+  }
+}
+
+// Every way of ending a request (approve, reject, expire, customer cancel) first CLAIMS it: active -> to.
+// Only one of them can win, so approve/reject/cancel/expire can never both act.
+export async function claimReplacement(db, newId, to) {
+  const r = await db.prepare(`UPDATE replacements SET status=? WHERE new_id=? AND status='active'`).bind(to, newId).run();
+  return r.meta.changes > 0;
+}
+
+export async function replacementForNew(db, newId) {
+  return db.prepare(`SELECT * FROM replacements WHERE new_id=?`).bind(newId).first();
+}
+
+export async function activeReplacementForOld(db, client, oldId) {
+  return db.prepare(`SELECT * FROM replacements WHERE client=? AND old_id=? AND status='active'`).bind(client, oldId).first();
+}
+
+export async function activeReplacementNewIds(db, client) {
+  const { results } = await db.prepare(`SELECT new_id FROM replacements WHERE client=? AND status='active'`).bind(client).all();
+  return new Set(results.map((r) => r.new_id));
+}
+
+export async function staleReplacements(db, cutoff) {
+  const { results } = await db.prepare(`SELECT * FROM replacements WHERE status='active' AND ts<? LIMIT 50`).bind(cutoff).all();
+  return results;
+}
+
+// Approve = one transaction (D1 batch): claim the request, cancel the original, confirm the replacement.
+// Statements 2 and 3 only act while the request is "done" AND the replacement is still pending, so a lost race
+// changes nothing: the customer never ends up with neither appointment.
+export async function finalizeReplacement(db, newId) {
+  const done = `EXISTS (SELECT 1 FROM replacements WHERE new_id=? AND status='done')`;
+  const newPending = `EXISTS (SELECT 1 FROM bookings WHERE id=? AND status='pending')`;
+  const res = await db.batch([
+    db.prepare(`UPDATE replacements SET status='done' WHERE new_id=? AND status='active' AND ${newPending}`).bind(newId, newId),
+    db.prepare(`UPDATE bookings SET status='cancelled' WHERE id=(SELECT old_id FROM replacements WHERE new_id=?) AND status IN ('pending','confirmed') AND ${done} AND ${newPending}`).bind(newId, newId, newId),
+    db.prepare(`UPDATE bookings SET status='confirmed' WHERE id=? AND status='pending' AND ${done}`).bind(newId, newId),
+  ]);
+  const ch = res.map((r) => r.meta.changes);
+  if (ch[0] === 1 && ch[2] === 1) return { ok: true, oldCancelled: ch[1] === 1 };
+  if (ch[0] === 1) await claimDone(db, newId); // should not happen; never leave a half state marked as done
+  return { ok: false };
+}
+async function claimDone(db, newId) {
+  await db.prepare(`UPDATE replacements SET status='void' WHERE new_id=? AND status='done'`).bind(newId).run();
+}
+
+// Cancelled/rejected/expired bookings whose Google Calendar event still has to be deleted (retried hourly).
+export async function undeletedEvents(db, client, limit = 20) {
+  const { results } = await db
+    .prepare(`SELECT * FROM bookings WHERE client=? AND status IN ('cancelled','rejected','expired') AND gcal_id IS NOT NULL AND created>? ORDER BY created DESC LIMIT ?`)
+    .bind(client, now() - 30 * 864e5, limit)
+    .all();
+  return results;
 }
 
 // Confirmed future bookings that never reached the Google Calendar (created recently), for the hourly retry.
@@ -200,6 +277,7 @@ export async function purge(db, retentionDays) {
     db.prepare(`DELETE FROM bookings WHERE end<?`).bind(cut),
     db.prepare(`DELETE FROM contacts WHERE last_in<? AND phone NOT IN (SELECT phone FROM bookings)`).bind(cut),
     db.prepare(`DELETE FROM deliveries WHERE ts<?`).bind(cut),
+    db.prepare(`DELETE FROM replacements WHERE ts<? AND status<>'active'`).bind(cut),
     db.prepare(`DELETE FROM rate WHERE ts<?`).bind(now() - 2 * 864e5),
   ]);
 }
