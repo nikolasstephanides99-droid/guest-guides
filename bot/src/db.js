@@ -1,4 +1,5 @@
 // D1 storage. Minimisation: bookings keep name, phone, service and slot (the old `reason` column is kept for old rows only and is no longer written or shown).
+import { findSensitive } from "./privacy.js";
 // Raw chat text lives in `messages` and is deleted after RETENTION_DAYS.
 
 export const SCHEMA = [
@@ -351,8 +352,12 @@ export async function corrections(db, client) {
   return results;
 }
 
+// Owner corrections are written by hand but can still contain patient details. A correction with recognised medical / ID /
+// payment content is NOT stored (returns false). Approved business wording belongs in the client config (info/faq), not here.
 export async function addCorrection(db, client, question, answer) {
+  if (findSensitive(`${question} ${answer}`).length) return false;
   await db.prepare(`INSERT INTO corrections (client, question, answer, ts) VALUES (?,?,?,?)`).bind(client, question.slice(0, 300), answer.slice(0, 600), now()).run();
+  return true;
 }
 
 export async function deleteCorrection(db, client, id) {

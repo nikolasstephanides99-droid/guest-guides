@@ -3,7 +3,7 @@ import * as db from "./db.js";
 import * as wa from "./wa.js";
 import * as gcal from "./gcal.js";
 import * as auth from "./auth.js";
-import { findSensitive, isSensitive, replyIsSensitive, minimize, maskPersonal, REDACTED, TOO_LONG, logErr } from "./privacy.js";
+import { findSensitive, isEmergency, isSensitive, replyIsSensitive, minimize, maskPersonal, REDACTED, TOO_LONG, logErr } from "./privacy.js";
 import { complete } from "./ai.js";
 import { freeSlots, slotsForPrompt, slotsForCustomer, strictLocalToTs, tsToLocal, human } from "./slots.js";
 
@@ -35,7 +35,8 @@ const T = {
   stList: { el: "Τα ραντεβού σας αυτή τη στιγμή:", en: "Your appointments right now:", ru: "Ваши записи сейчас:" },
   stProposal: { el: "Έχετε μια πρόταση που περιμένει το Ναι/Όχι σας (στο μήνυμα με τα κουμπιά). Δεν έχει κλειστεί ραντεβού μέχρι να πατήσετε Ναι.", en: "You have a proposal waiting for your Yes/No (in the message with the buttons). Nothing is booked until you press Yes.", ru: "У вас есть предложение, ожидающее вашего Да/Нет (в сообщении с кнопками). Запись не создана, пока вы не нажмёте Да." },
   stNone: { el: "Δεν υπάρχει ραντεβού ή αίτημα καταχωρημένο στο όνομά σας. Πείτε μου υπηρεσία, όνομα και ημέρα/ώρα για να ετοιμάσω πρόταση.", en: "There is no appointment or request registered for you. Tell me the service, your name and the day/time and I will prepare a proposal.", ru: "На вас не зарегистрировано ни записи, ни запроса. Назовите услугу, имя и день/время, и я подготовлю предложение." },
-  sensitive: { el: "Για την προστασία των δεδομένων σας δεν αποθηκεύω και δεν επεξεργάζομαι προσωπικά ή ιατρικά στοιχεία εδώ. Θα επικοινωνήσει μαζί σας κάποιος από την επιχείρηση. Παρακαλώ μη στέλνετε τέτοια στοιχεία μέσω WhatsApp.", en: "To protect your data I do not store or process personal or medical details here. Someone from the business will contact you. Please do not send such details over WhatsApp.", ru: "Для защиты ваших данных я не сохраняю и не обрабатываю здесь личные и медицинские сведения. С вами свяжется сотрудник. Пожалуйста, не отправляйте такие данные через WhatsApp." },
+  sensitive: { el: "Δεν αποθηκεύω και δεν προωθώ μηνύματα με ιατρικά ή άλλα ευαίσθητα στοιχεία (ο έλεγχος γίνεται αυτόματα). Παρακαλώ μη στέλνετε τέτοια στοιχεία μέσω WhatsApp. Έχω ενημερώσει την επιχείρηση να επικοινωνήσει μαζί σας· δεν μπορώ να εγγυηθώ πότε θα απαντήσει.", en: "I do not store or forward messages containing medical or other sensitive details (this is checked automatically). Please do not send such details over WhatsApp. I have notified the business to contact you; I cannot guarantee when they will reply.", ru: "Я не сохраняю и не пересылаю сообщения с медицинскими и другими чувствительными сведениями (проверка автоматическая). Пожалуйста, не отправляйте такие данные через WhatsApp. Я уведомил(а) бизнес, чтобы с вами связались; я не могу гарантировать, когда ответят." },
+  emergency: { el: "Αν πρόκειται για επείγον περιστατικό (δυσκολία στην αναπνοή, έντονη αιμορραγία, πρήξιμο προσώπου/λαιμού, υψηλός πυρετός, πόνος στο στήθος), καλέστε τώρα το 112 ή πηγαίνετε στα επείγοντα. Είμαι αυτοματοποιημένος βοηθός και δεν μπορώ να εκτιμήσω ιατρικά θέματα.", en: "If this is an emergency (difficulty breathing, heavy bleeding, swelling of the face or throat, high fever, chest pain), call 112 now or go to the emergency department. I am an automated assistant and cannot assess medical situations.", ru: "Если это экстренный случай (трудно дышать, сильное кровотечение, отёк лица или горла, высокая температура, боль в груди), немедленно позвоните 112 или обратитесь в скорую помощь. Я автоматический помощник и не могу оценивать медицинские состояния." },
   tooLong: { el: "Το μήνυμα είναι πολύ μεγάλο. Παρακαλώ γράψτε σύντομα: υπηρεσία, ημέρα/ώρα και όνομα.", en: "That message is too long. Please write briefly: the service, day/time and your name.", ru: "Сообщение слишком длинное. Напишите коротко: услуга, день/время и имя." },
   stale: { el: "Η κατάσταση του ραντεβού μόλις άλλαξε. Παρακαλώ ελέγξτε τα ραντεβού σας και ξαναδοκιμάστε.", en: "The appointment status has just changed. Please check your appointments and try again.", ru: "Статус записи только что изменился. Проверьте свои записи и попробуйте снова." },
   nobooking: { el: "Δεν βρήκα το ραντεβού που αναφέρετε. Θα σας απαντήσει κάποιος από την επιχείρηση.", en: "I could not find that appointment. Someone from the business will reply to you.", ru: "Я не нашёл эту запись. Сотрудник вам ответит." },
@@ -64,7 +65,8 @@ export async function onCustomer(env, cfg, msg, origin) {
   // Unsupported media is logged as a "system" row: it is deduplicated like any message but never shown to the AI.
   // P0-03: sensitive or oversized text is checked BEFORE anything is stored, sent to the AI or forwarded. Only a neutral
   // marker is stored (under the same webhook id, so duplicate webhooks are still ignored).
-  const sensitive = msg.unsupported ? [] : findSensitive(msg.text);
+  const emergency = !msg.unsupported && isEmergency(msg.text);
+  const sensitive = msg.unsupported ? [] : [...findSensitive(msg.text), ...(emergency ? ["emergency"] : [])];
   const tooLong = !msg.unsupported && !sensitive.length && privacyHigh(cfg) && String(msg.text).length > MAX_FREE_TEXT;
   const stored = msg.unsupported ? `[${msg.unsupported}: not supported]` : sensitive.length ? REDACTED : tooLong ? TOO_LONG : msg.text;
   const fresh = await db.logMessage(DB, cfg.id, phone, msg.unsupported || sensitive.length || tooLong ? "system" : "user", stored, msg.waId);
@@ -98,8 +100,9 @@ export async function onCustomer(env, cfg, msg, origin) {
 
   if (sensitive.length) { // never stored, never sent to the AI, never forwarded: fixed message + safe handoff (no excerpt)
     if (!before) await say(pick(cfg.ai_disclosure, lang));
+    if (emergency) await say(pick(T.emergency, lang)); // fixed emergency notice first: no diagnosis, no promise of an immediate reply
     await say(pick(T.sensitive, lang));
-    await handoff(env, cfg, phone, origin, true);
+    await handoff(env, cfg, phone, origin, true, emergency);
     return;
   }
   if (tooLong) { await say(pick(T.tooLong, lang)); return; }
@@ -137,11 +140,16 @@ export async function onCustomer(env, cfg, msg, origin) {
   let reply = String(out.reply || "").trim();
   const modelSaidNothing = !reply;
   // The model may not announce an outcome: if it does, the customer gets the real status from the database instead.
+  // Sensitive model output stops EVERYTHING: no action (book / cancel / reschedule) runs, nothing from it is forwarded or
+  // stored; the customer gets the fixed message and a human is called.
+  if (reply && replyIsSensitive(reply, cfg)) {
+    if (!before) await say(pick(cfg.ai_disclosure, L));
+    await say(pick(T.sensitive, L));
+    await handoff(env, cfg, phone, origin, true);
+    return;
+  }
   const guarded = Boolean(reply) && claimsOutcome(reply);
   if (guarded) reply = await verifiedStatus(env, cfg, phone, L);
-  // Whatever the model returns is checked too: personal / medical / ID / payment details are never forwarded or stored.
-  const leaked = Boolean(reply) && replyIsSensitive(reply, cfg);
-  if (leaked) reply = pick(T.sensitive, L);
   if (!before) reply = `${pick(cfg.ai_disclosure, L)}\n\n${reply}`.trim(); // first contact: always disclose AI
   const action = ["book", "reschedule", "cancel", "handoff"].includes(out.action) ? out.action : "none"; // unknown actions from the model are ignored
 
@@ -182,7 +190,6 @@ export async function onCustomer(env, cfg, msg, origin) {
     await handoff(env, cfg, phone, origin).catch((e2) => logErr("handoff error", e2));
     return;
   }
-  if (leaked && action === "none") await handoff(env, cfg, phone, origin); // the model produced personal / medical details: not forwarded, human called
   if (modelSaidNothing && action === "none") { // the model returned nothing useful
     await say(pick(T.error, L));
     await handoff(env, cfg, phone, origin);
@@ -224,7 +231,8 @@ export async function availability(env, cfg, minutes, exclude = null) {
 async function buildPrompt(env, cfg, phone, contact, slots) {
   const tz = cfg.timezone;
   // corrections are the owner's own Q&A: kept, but a correction that contains an ID or payment number is dropped and personal numbers / e-mails / links are masked
-  const fixes = (await db.corrections(env.DB, cfg.id)).filter((f) => !findSensitive(`${f.question} ${f.answer}`).some((k) => k !== "medical")).map((f) => ({ question: maskPersonal(f.question), answer: maskPersonal(f.answer) }));
+  // legacy corrections stored before P0-03 that look sensitive are never sent to the AI
+  const fixes = (await db.corrections(env.DB, cfg.id)).filter((f) => !findSensitive(`${f.question} ${f.answer}`).length).map((f) => ({ question: maskPersonal(f.question), answer: maskPersonal(f.answer) }));
   const mine = await db.phoneBookings(env.DB, cfg.id, phone);
   const svc = cfg.services.map((s) => `- ${s.id} | ${pick(s.name, "en")} / ${pick(s.name, "el")} | ${s.minutes} min | ${s.price || "ask"}`).join("\n");
   const wd = new Intl.DateTimeFormat("en-GB", { timeZone: tz, weekday: "long" }).format(new Date());
@@ -574,9 +582,9 @@ async function notifyOwner(env, cfg, text, buttons, origin, ref) {
 
 // Hands the conversation to a human. The owner gets ONLY the contact (phone + wa.me link): never a preview or excerpt
 // of what the customer wrote. For a sensitive message the owner is told that nothing was stored.
-async function handoff(env, cfg, phone, origin, sensitive = false) {
+async function handoff(env, cfg, phone, origin, sensitive = false, emergency = false) {
   await db.upsertContact(env.DB, cfg.id, phone, { paused: Date.now() });
-  const note = sensitive ? "\nΤο μήνυμά του περιείχε προσωπικά/ιατρικά στοιχεία και ΔΕΝ αποθηκεύτηκε. Μιλήστε του απευθείας." : "";
+  const note = sensitive ? `\n${emergency ? "⚠️ Πιθανό επείγον (ο πελάτης ενημερώθηκε να καλέσει 112). " : ""}Το μήνυμά του περιείχε προσωπικά/ιατρικά στοιχεία και ΔΕΝ αποθηκεύτηκε. Μιλήστε του απευθείας.` : "";
   await notifyOwner(env, cfg, `🙋 Ο πελάτης +${phone} θέλει να μιλήσει με άνθρωπο.${note}\nΑπαντήστε του: https://wa.me/${phone}`, null, origin);
 }
 

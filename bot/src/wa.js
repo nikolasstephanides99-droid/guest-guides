@@ -18,7 +18,7 @@ async function send(env, phoneId, payload) {
     logErr("WA send network error", e);
     return { ok: false, id: null, status: 0, code: "network", error: { message: "network error" } };
   }
-  if (!r.ok) console.log("WA send failed", r.status, body.error?.code ?? "", safeErr(body.error?.message ?? "")); // never the whole body: it can echo the number / text
+  if (!r.ok) console.log("WA send failed", r.status, body.error?.code ?? "", "" ); // never the whole body: it can echo the number / text
   const code = body.error?.code;
   return { ok: r.ok, id: body.messages?.[0]?.id || null, status: r.status, code, windowClosed: code === 131047, error: body.error };
 }

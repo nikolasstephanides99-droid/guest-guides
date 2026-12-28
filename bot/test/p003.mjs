@@ -161,7 +161,7 @@ const allRows = (sqlite) => { // every table, as one string: used to prove that 
 };
 const outgoing = () => JSON.stringify(net.sent);
 const toOwner = () => net.sent.filter((m) => m.to === OWNER);
-const fixedMsg = { el: /δεν αποθηκεύω και δεν επεξεργάζομαι/, en: /I do not store or process personal or medical details/, ru: /не сохраняю и не обрабатываю/ };
+const fixedMsg = { el: /Δεν αποθηκεύω και δεν προωθώ/, en: /I do not store or forward messages/, ru: /Я не сохраняю и не пересылаю/ };
 
 // Synthetic sensitive messages. `tok` is a distinctive fragment that must never appear in storage / AI payload / owner messages.
 const SENSITIVE = [
@@ -248,7 +248,7 @@ test("MODEL OUTPUT: medical / ID / card details produced by the model are never 
     const f = fresh(); f.ai.next = J({ action: "none", reply });
     await brain.onCustomer(f.env, f.cfg, wh(PH, "Καλημέρα", "mo-1"), "https://bot");
     assert.ok(!outgoing().includes(reply.slice(0, 20)), reply); assert.ok(!allRows(f.sqlite).includes(reply.slice(0, 20)), "bot row stores no sensitive reply");
-    assert.match(textsTo(PH).at(-1), /δεν αποθηκεύω|do not store|не сохраняю/); assert.ok((await db.getContact(f.env.DB, f.cfg.id, PH)).paused);
+    assert.match(textsTo(PH).at(-1), /Δεν αποθηκεύω και δεν προωθώ|I do not store or forward|Я не сохраняю и не пересылаю/); assert.ok((await db.getContact(f.env.DB, f.cfg.id, PH)).paused);
   }
   { const f = fresh({}, {}); f.cfg.faq = [{ q: "Εγκυμονούσες;", a: "Οι έγκυες να μας καλούν πρώτα." }];
     f.ai.next = J({ action: "none", reply: "Οι έγκυες να μας καλούν πρώτα." }); await brain.onCustomer(f.env, f.cfg, wh(PH, "τι ισχύει για εγκύους", "mo-2"), "https://bot"); }
@@ -346,6 +346,75 @@ test("NORMAL flows still work: booking via proposal, owner approval, reschedule;
   await press(f, PH, proposalButtons(PH).yes); const B = bookings(sqlite).find((b) => b.id !== A).id; await owner(f, "ok", B);
   assert.deepEqual([bk(sqlite, A).status, bk(sqlite, B).status], ["cancelled", "confirmed"]);
   assert.ok(!/Λόγος/.test(outgoing()));
+});
+
+
+test("CORRECTIONS (real admin path): sensitive corrections are refused before storage; legacy sensitive rows never reach the AI; clean corrections work and stay inside their business", async () => {
+  const f = fresh(); const { sqlite, env } = f; const adm = await auth.issue(env, auth.ADMIN_SCOPE, 600);
+  const post = (body) => admin(new Request(`https://bot/admin/${f.cfg.id}`, { method: "POST", headers: { cookie: "vadm=" + adm, origin: "https://bot" }, body: new URLSearchParams(body) }), env, [f.cfg], new URL(`https://bot/admin/${f.cfg.id}`));
+  for (const [q, a] of [["Ποιος είναι ο Aurora;", "Synthetic Patient Aurora has diabetes"], ["x", "Η κάρτα 4111 1111 1111 1111"], ["Ο Aurora", "έχει ΑΜΚΑ 01019012345"], ["ασθενής", "παίρνει ινσουλίνη"]]) {
+    const r = await post({ act: "fix", q, a }); assert.match(r.headers.get("location") || "", /fix=rejected/);
+  }
+  assert.equal(rows(sqlite, "SELECT * FROM corrections").length, 0, "nothing sensitive stored");
+  const ok = await post({ act: "fix", q: "Πόσο κοστίζει η λεύκανση;", a: "Η λεύκανση κοστίζει 120 ευρώ." }); assert.doesNotMatch(ok.headers.get("location") || "", /rejected/);
+  const page = await (await admin(new Request(`https://bot/admin/${f.cfg.id}`, { headers: { cookie: "vadm=" + adm } }), env, [f.cfg], new URL(`https://bot/admin/${f.cfg.id}?fix=rejected`))).text(); assert.match(page, /ΔΕΝ αποθηκεύτηκε/);
+  // a legacy row stored before P0-03
+  sqlite.prepare("INSERT INTO corrections (client,question,answer,ts) VALUES (?,?,?,?)").run(f.cfg.id, "Aurora;", "Synthetic Patient Aurora has diabetes", Date.now());
+  const B = { ...f.cfg, id: "clinic-b" }; await db.addCorrection(env.DB, "clinic-b", "Ωράριο B;", "Ανοίγουμε στις 9 (CLINIC-B-ONLY).");
+  for (const [cfg, ph, id] of [[f.cfg, PH, "c1"], [f.cfg, PH2, "c2"], [B, PH, "c3"]]) {
+    f.ai.next = J({ reply: "ok" }); await brain.onCustomer(env, cfg, wh(ph, "Καλημέρα", id), "https://bot");
+    const sys = JSON.stringify(f.ai.last);
+    assert.ok(!sys.includes("Aurora") && !sys.includes("diabetes"), "legacy sensitive correction not in the AI prompt");
+    assert.equal(sys.includes("λεύκανση κοστίζει 120"), cfg === f.cfg, "clean correction only for its own business");
+    assert.equal(sys.includes("CLINIC-B-ONLY"), cfg === B, "no cross-tenant corrections");
+  }
+});
+
+test("MODEL OUTPUT guard: a sensitive reply stops EVERY action (no proposal, booking, cancellation, reschedule) and hands off; approved FAQ text verbatim still works", async () => {
+  const cases = (f, bid) => [{ action: "book", slot: null }, { action: "cancel", booking_id: bid }, { action: "reschedule", booking_id: bid }, { action: "handoff" }, { action: "none" }];
+  for (const idx of [0, 1, 2, 3, 4]) {
+    const f = fresh(); f.cfg.faq = [{ q: "Έγκυες;", a: "Οι έγκυες να μας καλούν πρώτα." }];
+    sqlitePut(f);
+    const base = await goodBook(f); const act = cases(f, "keep-1")[idx];
+    f.ai.next = J({ ...base, ...act, reply: "Λυπάμαι για τον διαβήτη σας. Οι έγκυες να μας καλούν." });
+    await brain.onCustomer(f.env, f.cfg, wh(PH, "Καλημέρα", "mg-" + idx), "https://bot");
+    assert.equal(proposals(f.sqlite).length, 0, act.action + ": no proposal"); assert.equal(bookings(f.sqlite).filter((b) => b.id !== "keep-1").length, 0);
+    assert.equal(bk(f.sqlite, "keep-1").status, "confirmed", act.action + ": booking untouched");
+    assert.ok(!outgoing().includes("διαβήτη") && !allRows(f.sqlite).includes("διαβήτη"), act.action);
+    assert.equal(toOwner().length, 1, act.action + ": safe handoff"); assert.doesNotMatch(toOwner()[0].text.body, /διαβήτη|«/);
+    assert.match(textsTo(PH).at(-1), /Δεν αποθηκεύω και δεν προωθώ/);
+  }
+  // personalised claim that only shares a word with the FAQ is refused; the verbatim approved answer passes
+  const g = fresh(); g.cfg.faq = [{ q: "Έγκυες;", a: "Οι έγκυες να μας καλούν πρώτα." }];
+  g.ai.next = J({ reply: "Επειδή είστε έγκυος, η διάγνωσή σας απαιτεί προσοχή." }); await brain.onCustomer(g.env, g.cfg, wh(PH, "τι ισχύει;", "mg-p"), "https://bot");
+  assert.ok(!outgoing().includes("διάγνωσή")); assert.equal(toOwner().length, 1);
+  const h = fresh(); h.cfg.faq = g.cfg.faq; h.ai.next = J({ reply: "Οι έγκυες να μας καλούν πρώτα." }); await brain.onCustomer(h.env, h.cfg, wh(PH, "τι ισχύει;", "mg-v"), "https://bot");
+  assert.ok(textsTo(PH).some((x) => x.includes("Οι έγκυες να μας καλούν πρώτα."))); assert.equal(toOwner().length, 0);
+});
+const sqlitePut = (f) => f.sqlite.prepare("INSERT INTO bookings (id,client,phone,name,service,reason,start,end,status,created) VALUES ('keep-1',?,?,'Μαρία Π.','cleaning','',?,?,'confirmed',?)").run(f.cfg.id, PH, Date.now() + 30 * 864e5, Date.now() + 30 * 864e5 + 3600e3, Date.now());
+
+test("LOGS: no raw error text from provider / database / calendar / WhatsApp, whatever its prefix; no credentials, no payload echoes", async () => {
+  const bad = ["Synthetic Patient Aurora has diabetes", "35799111111", SECRETS[2], "a.b@c.com", "Bearer abc"];
+  const errs = [new Error("Calendar Synthetic Patient Aurora has diabetes 35799111111"), new Error("Google 403: Synthetic Patient Aurora has diabetes " + SECRETS[2]), new Error("UNIQUE constraint failed: messages.text='Synthetic Patient Aurora has diabetes'"), new Error("D1_ERROR: a.b@c.com Bearer abc"), Object.assign(new Error("x"), { name: "Synthetic Patient Aurora has diabetes", code: "Synthetic Patient Aurora has diabetes", status: 500 }), "Synthetic Patient Aurora has diabetes", { message: "35799111111" }];
+  for (const e of errs) { logs.length = 0; const f = fresh(); f.ai.err = e; await brain.onCustomer(f.env, f.cfg, wh(PH, "Καλημέρα", "lg-x" + Math.random()), "https://bot"); const all = logs.join("\n"); assert.ok(all.length > 0); for (const b of bad) assert.ok(!all.includes(b), `log contains ${b} for ${String(e?.message ?? e).slice(0, 30)}`); assert.ok(!/    at /.test(all)); }
+  // WhatsApp send failure whose API payload echoes the customer's text
+  logs.length = 0; const f = fresh(); net.wa = () => new Response(JSON.stringify({ error: { code: 131026, message: "undeliverable Synthetic Patient Aurora has diabetes to +35799111111", error_data: { details: "a.b@c.com" } } }), { status: 400 });
+  await brain.onCustomer(f.env, f.cfg, wh(PH, "Καλημέρα", "lg-wa"), "https://bot").catch(() => {}); const all = logs.join("\n");
+  assert.ok(/WA send failed/.test(all) && /131026/.test(all)); for (const b of bad) assert.ok(!all.includes(b), "WA log contains " + b);
+  assert.ok(!all.includes(SECRETS[0]) && !all.includes(SECRETS[1]) && !all.includes(SECRETS[3]));
+});
+
+test("EMERGENCY (EL/EN/RU/greeklish): fixed emergency notice (112, no diagnosis, no promised reply time) BEFORE the sensitive handoff; nothing stored, nothing sent to the AI, nothing forwarded", async () => {
+  const E = [["en", "I have heavy bleeding", "bleeding"], ["en", "I can't breathe, my face is swelling", "breathe"], ["el", "Έχω έντονη αιμορραγία και δεν μπορώ να αναπνεύσω", "αιμορραγία"], ["el", "δυσκολία στην αναπνοή", "αναπνοή"], ["ru", "У меня сильное кровотечение", "кровотечение"], ["ru", "Мне трудно дышать", "дышать"], ["el", "pola aima, den mporo na anapneo", "aima"]];
+  for (const [lang, text0, tok] of E) { const text = text0 + " zq9";
+    const f = fresh(); await brain.onCustomer(f.env, f.cfg, wh(PH, text, "em-1"), "https://bot"); await brain.onCustomer(f.env, f.cfg, wh(PH, text, "em-1"), "https://bot");
+    assert.equal(f.ai.calls, 0); assert.ok(!allRows(f.sqlite).includes(text) && !outgoing().includes(text) , text);
+    const msgs = textsTo(PH).filter((x) => !/ψηφιακός βοηθός|AI assistant|AI-ассистент|AI\)/.test(x)); assert.equal(msgs.length, 2, text);
+    assert.match(msgs[0], /112/); assert.match(msgs[1], /Δεν αποθηκεύω και δεν προωθώ|I do not store or forward|Я не сохраняю и не пересылаю/);
+    assert.doesNotMatch(msgs.join(" "), /σύντομα|immediately|soon|σε λίγο|сразу|скоро|διάγνωση|diagnos/i);
+    assert.equal(toOwner().length, 1); assert.match(toOwner()[0].text.body, /επείγον/); assert.ok(!toOwner()[0].text.body.includes(tok)); assert.ok((await db.getContact(f.env.DB, f.cfg.id, PH)).paused);
+  }
+  const g = fresh(); await brain.onCustomer(g.env, g.cfg, wh(PH, "Έχω διαβήτη", "em-2"), "https://bot"); assert.ok(!textsTo(PH).some((x) => /112/.test(x)), "no emergency notice for a non-emergency sensitive message");
 });
 
 for (const [name, fn] of tests.filter(([n]) => !process.env.ONLY || new RegExp(process.env.ONLY).test(n))) {

@@ -49,17 +49,24 @@ export function findSensitive(text) {
 }
 export const isSensitive = (text) => findSensitive(text).length > 0;
 
-// Text the BUSINESS wrote itself (info, FAQ, hours): medical words that appear there are the business's own wording
-// and are allowed in a model reply (e.g. "pregnant women please call us"). Anything else is not.
+// A model reply is sensitive if it contains ANY recognised medical / ID / payment detail. There is no exemption for words
+// that also appear in the business's info/FAQ (that would let a personalised claim through). The only exception is an
+// approved FAQ/info answer repeated VERBATIM (the whole reply equals one approved text), which is fixed, non-personal wording.
 export function replyIsSensitive(reply, cfg) {
-  const kinds = findSensitive(reply);
-  if (kinds.some((k) => k !== "medical")) return true;
-  if (!kinds.length) return false;
-  const t = norm(reply);
-  const own = norm([cfg?.info, cfg?.hours_text, ...(cfg?.faq || []).map((f) => `${f.q} ${f.a}`)].join(" "));
-  for (const re of MEDICAL) for (const m of t.matchAll(new RegExp(re.source, "g"))) if (!own.includes(m[0].trim())) return true; // every medical word must be the business's own
-  return false;
+  if (!findSensitive(reply).length) return false;
+  const t = norm(reply).replace(/\s+/g, " ").trim();
+  const approved = [...(cfg?.faq || []).map((f) => f.a), cfg?.hours_text].filter(Boolean).map((a) => norm(a).replace(/\s+/g, " ").trim());
+  return !approved.includes(t);
 }
+
+// Deterministic emergency signals (a short list, EL/EN/RU/greeklish). Best effort, like everything here.
+const EMERGENCY = [
+  /δυσκολι[αε]? (στην )?αναπνο|δεν μπορω να αναπνε|πνιγομαι|ασφυξ|πρηζεται (το )?προσωπο|πρηξιμο (στο )?(προσωπο|λαιμο)|πρηζεται ο λαιμοσ|βαρια αιμορραγ|πολυ αιμα|αιμορραγι[αε] (δεν )?σταματ|ψηλο πυρετο|υψηλο πυρετο|πονο στο στηθοσ|λιποθυμ|χασα τισ αισθησεισ|αναισθητ/,
+  /heavy bleeding|bleeding (a lot|heavily|badly|won'?t stop|will not stop)|can'?t breathe|cannot breathe|difficulty breathing|trouble breathing|short of breath|choking|swollen (face|throat|neck)|(face|throat|neck) (is )?swell|high fever|chest pain|unconscious|fainted|passed out|anaphyla/,
+  /сильн\S* кровотеч|сильно кровит|кровь не останавлива|кровотечение не|не могу дышать|трудно дышать|затрудн\S* дыхани|задыха|отек\S* (лица|горла|шеи)|опухло (лицо|горло)|высок\S* температур|боль в груди|потерял\S* сознани|без сознани/,
+  /dyskolia anapnoi|den mporo na anapneo|pnigomai|prizetai to prosopo|prizetai o laimos|pola aima|aimorragia den stamataei|varia aimorragia|ipsilos pireto|psilo pireto|ponos sto stithos|lipothimi|exasa tis aisthisis/,
+];
+export const isEmergency = (text) => { const t = norm(text); return EMERGENCY.some((re) => re.test(t)); };
 
 // What may be sent to the AI from stored history: sensitive messages are replaced, numbers / e-mails / links are masked,
 // length is capped. (Old stored messages were never checked before P0-03.)
@@ -77,14 +84,13 @@ export function minimize(text, max = 300) {
 export const maskPersonal = (text, max = 600) => String(text ?? "").replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "[email]").replace(/https?:\/\/\S+/gi, "[link]").replace(/\+?\d[\d ()-]{5,}\d/g, "[number]").slice(0, max);
 
 // ---- logs ----
-// Error text for logs: the error name and status/code always; the message only for our own / database / calendar
-// errors (they never contain customer text). Provider and WhatsApp messages can echo what the customer wrote, so
-// their text is never logged. No stacks. Digits and e-mails are masked, capped.
-const INTERNAL = /^(Calendar|Google|UNIQUE|constraint|NOT NULL|D1_|SQLITE|replacement|proposal|Provided value|no such|injected)/i;
+// Error text for logs: NEVER the message (provider, database, calendar and WhatsApp errors can echo what the customer
+// wrote, and no prefix is trustworthy). Only the error class name and a short technical status/code, both checked
+// against a strict character set, so no free text can pass through.
 export function safeErr(e) {
-  const m = String(e?.message ?? (typeof e === "string" ? e : "")).replace(/\s+/g, " ");
-  const code = e?.status ?? e?.code;
-  const shown = INTERNAL.test(m) ? ": " + m.replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "[email]").replace(/\+?\d[\d ()-]{5,}\d/g, "[number]").replace(/["'«»][^"'«»]{12,}["'«»]/g, "[text]").slice(0, 160) : "";
-  return `${e?.name || "Error"}${code ? ` (${code})` : ""}${shown}`;
+  const name = /^[A-Za-z]{1,40}$/.test(String(e?.name ?? "")) ? e.name : "Error";
+  const c = e?.status ?? e?.code;
+  const code = (typeof c === "number" && Number.isFinite(c)) || (typeof c === "string" && /^[A-Z0-9_]{1,30}$/.test(c)) ? c : null;
+  return code === null ? name : `${name} (${code})`;
 }
 export const logErr = (label, e) => console.log(label, safeErr(e));

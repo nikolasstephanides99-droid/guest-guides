@@ -131,7 +131,7 @@ export async function admin(req, env, clients, url) {
         await db.upsertContact(env.DB, cfg.id, ph, { paused: Date.now() });
       } else if (a === "pause" && ph) await db.upsertContact(env.DB, cfg.id, ph, { paused: Date.now() });
       else if (a === "resume" && ph) await db.upsertContact(env.DB, cfg.id, ph, { paused: 0 });
-      else if (a === "fix" && f.get("q") && f.get("a")) await db.addCorrection(env.DB, cfg.id, String(f.get("q")), String(f.get("a")));
+      else if (a === "fix" && f.get("q") && f.get("a")) { if (!(await db.addCorrection(env.DB, cfg.id, String(f.get("q")), String(f.get("a"))))) return back(base(`/${cfg.id}?fix=rejected`)); }
       else if (a === "delfix") await db.deleteCorrection(env.DB, cfg.id, Number(f.get("id")));
       return back(base(`/${cfg.id}${ph && a !== "fix" && a !== "delfix" ? "/" + ph : ""}`));
     }
@@ -148,7 +148,7 @@ export async function admin(req, env, clients, url) {
     const fixes = await db.corrections(env.DB, cfg.id);
     return page(`Admin – ${cfg.id}`, `<p><a href="${base()}">← Πελάτες</a></p><h1>${esc(pick(cfg.name))}</h1>
 <h2>Συνομιλίες (${convs.length})</h2>${convs.map((c) => `<a href="${base(`/${cfg.id}/${encodeURIComponent(c.phone)}`)}" style="text-decoration:none;color:inherit"><div class="c"><div class="t">${esc(c.name || "+" + c.phone)}${paused(c) ? '<span class="tag">Άνθρωπος</span>' : ""}</div><div class="m">+${esc(c.phone)} · ${c.n} μηνύματα · ${esc(human(c.ts, cfg.timezone))}</div></div></a>`).join("") || '<p class="m">Καμία ακόμα.</p>'}
-<h2>Διορθώσεις απαντήσεων (${fixes.length})</h2>${fixes.map((x) => `<div class="c"><div class="t">${esc(x.question)}</div><div>${esc(x.answer)}</div><form method="post" class="row"><input type="hidden" name="id" value="${x.id}"><button class="gh" name="act" value="delfix">Διαγραφή</button></form></div>`).join("")}
+${url.searchParams.get("fix") === "rejected" ? '<p class="c" style="border-color:#c33"><b>Η διόρθωση ΔΕΝ αποθηκεύτηκε:</b> περιέχει ιατρικά, ταυτοποιητικά ή πληρωμής στοιχεία. Γράψτε μια γενική απάντηση χωρίς προσωπικά στοιχεία.</p>' : ""}<h2>Διορθώσεις απαντήσεων (${fixes.length})</h2>${fixes.map((x) => `<div class="c"><div class="t">${esc(x.question)}</div><div>${esc(x.answer)}</div><form method="post" class="row"><input type="hidden" name="id" value="${x.id}"><button class="gh" name="act" value="delfix">Διαγραφή</button></form></div>`).join("")}
 <div class="c"><form method="post"><div class="t">Νέα διόρθωση</div><p class="m">Ερώτηση πελάτη και η σωστή απάντηση. Το bot την ακολουθεί από το επόμενο μήνυμα.</p>
 <input name="q" placeholder="π.χ. Δέχεστε κάρτα;" required><p></p><textarea name="a" rows="3" placeholder="π.χ. Ναι, δεχόμαστε όλες τις κάρτες." required></textarea><div class="row"><button name="act" value="fix">Αποθήκευση</button></div></form></div>`);
   }
