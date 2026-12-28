@@ -180,7 +180,7 @@ test("calendar unreachable while reading availability: customer gets a clear mes
   assert.equal(active(sqlite).length, 0);
   assert.equal(ai.calls, 0, "no AI call without availability");
   assert.ok((await db.getContact(env.DB, cfg.id, "35799111111")).paused, "handed off to a human");
-  assert.ok(textsTo(OWNER).some((t) => /θέλει άνθρωπο/.test(t)));
+  assert.ok(textsTo(OWNER).some((t) => /θέλει να μιλήσει με άνθρωπο/.test(t)));
 });
 
 test("one transient calendar read error is retried and the customer never notices", async () => {
@@ -537,7 +537,7 @@ test("AI failures: provider error, garbage, empty answer: the customer always ge
   await brain.onCustomer(env, cfg, wh("35799111111", "γεια", "f1"), "https://bot");
   assert.match(textsTo("35799111111").at(-1), /τεχνικό πρόβλημα/);
   assert.ok((await db.getContact(env.DB, cfg.id, "35799111111")).paused);
-  assert.ok(textsTo(OWNER).some((t) => /θέλει άνθρωπο/.test(t)));
+  assert.ok(textsTo(OWNER).some((t) => /θέλει να μιλήσει με άνθρωπο/.test(t)));
   ai.err = null;
   ai.next = "I am just plain text, not JSON";
   await brain.onCustomer(env, cfg, wh("35799222222", "γεια", "f2"), "https://bot");

@@ -1,4 +1,4 @@
-// D1 storage. GDPR: we keep only name, phone, slot and a short reason in bookings.
+// D1 storage. Minimisation: bookings keep name, phone, service and slot (the old `reason` column is kept for old rows only and is no longer written or shown).
 // Raw chat text lives in `messages` and is deleted after RETENTION_DAYS.
 
 export const SCHEMA = [
@@ -415,11 +415,14 @@ export async function consumeBookProposal(db, proposalId, b, ts = now()) {
 }
 
 export async function purge(db, retentionDays) {
-  const cut = now() - retentionDays * 864e5;
+  // an invalid / missing / zero / negative setting must never mean "keep nothing" or "keep forever": fall back to 30 days
+  const days = Number.isFinite(Number(retentionDays)) && Number(retentionDays) >= 1 ? Number(retentionDays) : 30;
+  const cut = now() - days * 864e5;
   await db.batch([
     db.prepare(`DELETE FROM messages WHERE ts<?`).bind(cut),
     db.prepare(`DELETE FROM bookings WHERE end<?`).bind(cut),
-    db.prepare(`DELETE FROM contacts WHERE last_in<? AND phone NOT IN (SELECT phone FROM bookings)`).bind(cut),
+    // per business: another business's booking with the same phone number must not keep this business's contact alive
+    db.prepare(`DELETE FROM contacts WHERE last_in<? AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.client=contacts.client AND b.phone=contacts.phone)`).bind(cut),
     db.prepare(`DELETE FROM deliveries WHERE ts<?`).bind(cut),
     db.prepare(`DELETE FROM replacements WHERE ts<? AND status<>'active'`).bind(cut),
     db.prepare(`DELETE FROM rate WHERE ts<?`).bind(now() - 2 * 864e5),

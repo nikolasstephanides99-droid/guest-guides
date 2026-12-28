@@ -5,6 +5,7 @@ import * as db from "./db.js";
 import * as wa from "./wa.js";
 import * as auth from "./auth.js";
 import { onCustomer, onOwner, hourly } from "./brain.js";
+import { logErr } from "./privacy.js";
 import { business, admin } from "./pages.js";
 import { runSim } from "./sim.js";
 import CLIENTS from "../clients/index.js";
@@ -27,7 +28,7 @@ export default {
       let body;
       try { body = JSON.parse(raw); } catch { return new Response("Bad JSON", { status: 400 }); }
       // Answer Meta at once; do the work in the background.
-      ctx.waitUntil(handle(env, clients, body, url.origin).catch((e) => console.log("handle error", e.stack || e)));
+      ctx.waitUntil(handle(env, clients, body, url.origin).catch((e) => logErr("handle error", e)));
       return new Response("OK");
     }
 
@@ -61,7 +62,7 @@ export default {
 async function handle(env, clients, body, origin) {
   // Delivery receipts for messages we sent: update the real outcome (sent/delivered/read/failed).
   for (const st of wa.parseStatuses(body)) {
-    await db.setDeliveryStatus(env.DB, st.id, st.status, st.status === "failed" ? String(st.code ?? "failed") : null).catch((e) => console.log("status error", e.message));
+    await db.setDeliveryStatus(env.DB, st.id, st.status, st.status === "failed" ? String(st.code ?? "failed") : null).catch((e) => logErr("status error", e));
   }
   for (const msg of wa.parseWebhook(body)) {
     if (msg.ignore) continue; // reactions
@@ -72,6 +73,6 @@ async function handle(env, clients, body, origin) {
     try { // one failing message must not drop the rest of the batch
       if (cfg.owner_phone && msg.from === cfg.owner_phone) await onOwner(env, cfg, msg, origin);
       else await onCustomer(env, cfg, msg, origin);
-    } catch (e) { console.log("message error", e.stack || e); }
+    } catch (e) { logErr("message error", e); }
   }
 }

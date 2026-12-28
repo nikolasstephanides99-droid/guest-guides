@@ -96,7 +96,7 @@ export async function createEvent(env, cfg, b, title) {
     const j = await retryOnce(() => call(env, `/calendars/${encodeURIComponent(cfg.gcal_id)}/events`, "POST", {
       id,
       summary: title,
-      description: `Τηλ: +${b.phone}\n${b.reason || ""}\n(VoithAI)`,
+      description: `Τηλ: +${b.phone}\n(VoithAI)`, // no free-text reason is ever written to the calendar
       start: { dateTime: new Date(b.start).toISOString() },
       end: { dateTime: new Date(b.end).toISOString() },
     }));

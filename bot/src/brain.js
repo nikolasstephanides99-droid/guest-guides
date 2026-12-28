@@ -3,6 +3,7 @@ import * as db from "./db.js";
 import * as wa from "./wa.js";
 import * as gcal from "./gcal.js";
 import * as auth from "./auth.js";
+import { findSensitive, isSensitive, replyIsSensitive, minimize, maskPersonal, REDACTED, TOO_LONG, logErr } from "./privacy.js";
 import { complete } from "./ai.js";
 import { freeSlots, slotsForPrompt, slotsForCustomer, strictLocalToTs, tsToLocal, human } from "./slots.js";
 
@@ -34,6 +35,8 @@ const T = {
   stList: { el: "Τα ραντεβού σας αυτή τη στιγμή:", en: "Your appointments right now:", ru: "Ваши записи сейчас:" },
   stProposal: { el: "Έχετε μια πρόταση που περιμένει το Ναι/Όχι σας (στο μήνυμα με τα κουμπιά). Δεν έχει κλειστεί ραντεβού μέχρι να πατήσετε Ναι.", en: "You have a proposal waiting for your Yes/No (in the message with the buttons). Nothing is booked until you press Yes.", ru: "У вас есть предложение, ожидающее вашего Да/Нет (в сообщении с кнопками). Запись не создана, пока вы не нажмёте Да." },
   stNone: { el: "Δεν υπάρχει ραντεβού ή αίτημα καταχωρημένο στο όνομά σας. Πείτε μου υπηρεσία, όνομα και ημέρα/ώρα για να ετοιμάσω πρόταση.", en: "There is no appointment or request registered for you. Tell me the service, your name and the day/time and I will prepare a proposal.", ru: "На вас не зарегистрировано ни записи, ни запроса. Назовите услугу, имя и день/время, и я подготовлю предложение." },
+  sensitive: { el: "Για την προστασία των δεδομένων σας δεν αποθηκεύω και δεν επεξεργάζομαι προσωπικά ή ιατρικά στοιχεία εδώ. Θα επικοινωνήσει μαζί σας κάποιος από την επιχείρηση. Παρακαλώ μη στέλνετε τέτοια στοιχεία μέσω WhatsApp.", en: "To protect your data I do not store or process personal or medical details here. Someone from the business will contact you. Please do not send such details over WhatsApp.", ru: "Для защиты ваших данных я не сохраняю и не обрабатываю здесь личные и медицинские сведения. С вами свяжется сотрудник. Пожалуйста, не отправляйте такие данные через WhatsApp." },
+  tooLong: { el: "Το μήνυμα είναι πολύ μεγάλο. Παρακαλώ γράψτε σύντομα: υπηρεσία, ημέρα/ώρα και όνομα.", en: "That message is too long. Please write briefly: the service, day/time and your name.", ru: "Сообщение слишком длинное. Напишите коротко: услуга, день/время и имя." },
   stale: { el: "Η κατάσταση του ραντεβού μόλις άλλαξε. Παρακαλώ ελέγξτε τα ραντεβού σας και ξαναδοκιμάστε.", en: "The appointment status has just changed. Please check your appointments and try again.", ru: "Статус записи только что изменился. Проверьте свои записи и попробуйте снова." },
   nobooking: { el: "Δεν βρήκα το ραντεβού που αναφέρετε. Θα σας απαντήσει κάποιος από την επιχείρηση.", en: "I could not find that appointment. Someone from the business will reply to you.", ru: "Я не нашёл эту запись. Сотрудник вам ответит." },
   slow: { el: "Λάβαμε πολλά μηνύματα σε λίγη ώρα. Παρακαλώ δοκιμάστε ξανά σε λίγα λεπτά.", en: "We received many messages in a short time. Please try again in a few minutes.", ru: "Мы получили слишком много сообщений. Пожалуйста, попробуйте снова через несколько минут." },
@@ -48,14 +51,23 @@ const RATE_10M = 15, RATE_DAY = 150; // messages per phone number: per 10 minute
 export const detectLang = (s) => (/[Ͱ-Ͽἀ-῿]/.test(s) ? "el" : /[Ѐ-ӿ]/.test(s) ? "ru" : "en");
 const pick = (obj, lang) => (typeof obj === "string" ? obj : obj?.[lang] || obj?.el || obj?.en || "");
 const HUMAN = /^\s*(άνθρωπος|ανθρωπος|anthropos|anthrwpos|human|person|operator|человек|оператор)[\s.!]*$/i;
-const PAUSE_MS = 12 * 3600e3; // bot stays quiet this long after a human takes over
+const PAUSE_MS = 12 * 3600e3;
+// P0-03 safe-by-default limit on free text. "high" (default for every business unless clients/*.json says "standard"):
+// long messages (where people paste health stories) are not stored or sent to the AI, and the AI sees a short, masked history.
+const privacyHigh = (cfg) => cfg.privacy_level !== "standard";
+const MAX_FREE_TEXT = 400; // bot stays quiet this long after a human takes over
 
 // ---------- incoming customer message ----------
 export async function onCustomer(env, cfg, msg, origin) {
   const { DB } = env;
   const phone = msg.from;
   // Unsupported media is logged as a "system" row: it is deduplicated like any message but never shown to the AI.
-  const fresh = await db.logMessage(DB, cfg.id, phone, msg.unsupported ? "system" : "user", msg.unsupported ? `[${msg.unsupported}: not supported]` : msg.text, msg.waId);
+  // P0-03: sensitive or oversized text is checked BEFORE anything is stored, sent to the AI or forwarded. Only a neutral
+  // marker is stored (under the same webhook id, so duplicate webhooks are still ignored).
+  const sensitive = msg.unsupported ? [] : findSensitive(msg.text);
+  const tooLong = !msg.unsupported && !sensitive.length && privacyHigh(cfg) && String(msg.text).length > MAX_FREE_TEXT;
+  const stored = msg.unsupported ? `[${msg.unsupported}: not supported]` : sensitive.length ? REDACTED : tooLong ? TOO_LONG : msg.text;
+  const fresh = await db.logMessage(DB, cfg.id, phone, msg.unsupported || sensitive.length || tooLong ? "system" : "user", stored, msg.waId);
   if (!fresh) return; // duplicate webhook
   const before = await db.getContact(DB, cfg.id, phone);
   const lang = msg.unsupported ? before?.lang || "el" : detectLang(msg.text) === "en" && before?.lang ? before.lang : detectLang(msg.text);
@@ -84,6 +96,14 @@ export async function onCustomer(env, cfg, msg, origin) {
     return;
   }
 
+  if (sensitive.length) { // never stored, never sent to the AI, never forwarded: fixed message + safe handoff (no excerpt)
+    if (!before) await say(pick(cfg.ai_disclosure, lang));
+    await say(pick(T.sensitive, lang));
+    await handoff(env, cfg, phone, origin, true);
+    return;
+  }
+  if (tooLong) { await say(pick(T.tooLong, lang)); return; }
+
   // P0-01: the ONLY way a proposal is confirmed or declined is a genuine interactive button reply. Plain text that
   // looks like a button id, the model, and the owner's buttons (ok:/no:) never reach this path.
   const pm = msg.buttonKind === "button_reply" // a list row, a template button or plain text can never confirm
@@ -94,7 +114,7 @@ export async function onCustomer(env, cfg, msg, origin) {
   if (HUMAN.test(msg.text)) {
     if (!before) await say(pick(cfg.ai_disclosure, lang));
     await say(pick(cfg.handoff_text, lang));
-    await handoff(env, cfg, phone, msg.text, origin);
+    await handoff(env, cfg, phone, origin);
     return;
   }
 
@@ -103,12 +123,12 @@ export async function onCustomer(env, cfg, msg, origin) {
   try {
     slots = await availability(env, cfg);
     const system = await buildPrompt(env, cfg, phone, contact, slots);
-    const hist = toChat(await db.history(DB, cfg.id, phone, 14));
+    const hist = toChat(await db.history(DB, cfg.id, phone, privacyHigh(cfg) ? 8 : 14)); // masked: see toChat
     out = await complete(env, system, hist);
   } catch (e) {
-    console.log("AI/availability error", e.stack || e);
+    logErr("AI/availability error", e);
     await say(pick(T.error, lang));
-    await handoff(env, cfg, phone, msg.text, origin);
+    await handoff(env, cfg, phone, origin);
     return;
   }
 
@@ -119,6 +139,9 @@ export async function onCustomer(env, cfg, msg, origin) {
   // The model may not announce an outcome: if it does, the customer gets the real status from the database instead.
   const guarded = Boolean(reply) && claimsOutcome(reply);
   if (guarded) reply = await verifiedStatus(env, cfg, phone, L);
+  // Whatever the model returns is checked too: personal / medical / ID / payment details are never forwarded or stored.
+  const leaked = Boolean(reply) && replyIsSensitive(reply, cfg);
+  if (leaked) reply = pick(T.sensitive, L);
   if (!before) reply = `${pick(cfg.ai_disclosure, L)}\n\n${reply}`.trim(); // first contact: always disclose AI
   const action = ["book", "reschedule", "cancel", "handoff"].includes(out.action) ? out.action : "none"; // unknown actions from the model are ignored
 
@@ -131,7 +154,7 @@ export async function onCustomer(env, cfg, msg, origin) {
     const old = await db.getBooking(DB, out.booking_id);
     if (!old || old.phone !== phone || old.client !== cfg.id || !["pending", "confirmed"].includes(old.status)) {
       reply = pick(T.nobooking, L); // never let the model claim a move that did not happen
-      await handoff(env, cfg, phone, msg.text, origin);
+      await handoff(env, cfg, phone, origin);
     } else {
       // The original stays untouched. Only a confirmed proposal creates a replacement request (P0-02 rules apply then).
       const r = await propose(env, cfg, phone, out, L, contact, old);
@@ -146,22 +169,23 @@ export async function onCustomer(env, cfg, msg, origin) {
       else reply = `${pick(T.cancelled, L)}\n${pick(cfg.services.find((s) => s.id === b.service)?.name, L)}, ${human(b.start, cfg.timezone, L)}`; // from the real state, not the model's words
     } else {
       reply = pick(T.nobooking, L); // invalid / foreign booking id: do not confirm a cancellation that did not happen
-      await handoff(env, cfg, phone, msg.text, origin);
+      await handoff(env, cfg, phone, origin);
     }
   } else if (action === "handoff") {
     if (!reply || guarded) reply = pick(cfg.handoff_text, L);
-    await handoff(env, cfg, phone, msg.text, origin);
+    await handoff(env, cfg, phone, origin);
   }
   } catch (e) {
     // Never leave the customer in silence: tell them plainly and call a human.
-    console.log("action error", e.stack || e);
+    logErr("action error", e);
     await say(pick(T.error, L));
-    await handoff(env, cfg, phone, msg.text, origin).catch((e2) => console.log("handoff error", e2.message));
+    await handoff(env, cfg, phone, origin).catch((e2) => logErr("handoff error", e2));
     return;
   }
+  if (leaked && action === "none") await handoff(env, cfg, phone, origin); // the model produced personal / medical details: not forwarded, human called
   if (modelSaidNothing && action === "none") { // the model returned nothing useful
     await say(pick(T.error, L));
-    await handoff(env, cfg, phone, msg.text, origin);
+    await handoff(env, cfg, phone, origin);
     return;
   }
   if (reply) await say(reply);
@@ -170,11 +194,13 @@ export async function onCustomer(env, cfg, msg, origin) {
 function toChat(rows) {
   const out = [];
   for (const r of rows) {
-    if (r.role === "system") continue; // delivery failures and unsupported media are not conversation
+    if (r.role === "system") continue; // delivery failures, unsupported media and removed messages are not conversation
+    const text = minimize(r.text); // old messages were stored before the sensitive-content check existed: re-check, mask numbers / e-mails / links
+    if (text === "[removed]") continue;
     const role = r.role === "user" ? "user" : "assistant";
     const last = out[out.length - 1];
-    if (last && last.role === role) last.content += "\n" + r.text;
-    else out.push({ role, content: r.text });
+    if (last && last.role === role) last.content += "\n" + text;
+    else out.push({ role, content: text });
   }
   while (out.length && out[0].role !== "user") out.shift();
   return out;
@@ -197,7 +223,8 @@ export async function availability(env, cfg, minutes, exclude = null) {
 
 async function buildPrompt(env, cfg, phone, contact, slots) {
   const tz = cfg.timezone;
-  const fixes = await db.corrections(env.DB, cfg.id);
+  // corrections are the owner's own Q&A: kept, but a correction that contains an ID or payment number is dropped and personal numbers / e-mails / links are masked
+  const fixes = (await db.corrections(env.DB, cfg.id)).filter((f) => !findSensitive(`${f.question} ${f.answer}`).some((k) => k !== "medical")).map((f) => ({ question: maskPersonal(f.question), answer: maskPersonal(f.answer) }));
   const mine = await db.phoneBookings(env.DB, cfg.id, phone);
   const svc = cfg.services.map((s) => `- ${s.id} | ${pick(s.name, "en")} / ${pick(s.name, "el")} | ${s.minutes} min | ${s.price || "ask"}`).join("\n");
   const wd = new Intl.DateTimeFormat("en-GB", { timeZone: tz, weekday: "long" }).format(new Date());
@@ -232,16 +259,16 @@ RULES:
 FREE SLOTS (local time; offer ONLY these, never invent times; days not listed are closed or full):
 ${slotsForPrompt(slots, tz)}
 
-CUSTOMER: name ${contact.name ? `"${contact.name}"` : "unknown"}.
+CUSTOMER: name ${validName(contact.name) && !isSensitive(contact.name) ? `"${cleanName(contact.name)}"` : "unknown"}.
 ${mine.length ? `Existing bookings:\n${mine.map((b) => `- booking_id ${b.id}: ${tsToLocal(b.start, tz)} ${b.service} (${b.status})`).join("\n")}` : "No upcoming bookings. If they want to cancel or move one, say you cannot find a booking for this number and use action \"handoff\"."}
 
 BOOKING: find the service, ask the preferred day/time, offer up to 3 free slots, ask the full name if unknown. If the wanted day/time is not in FREE SLOTS, say it is not available and offer the nearest free slots. Only when the customer clearly chose ONE listed slot and you know the name, use action "book" with the exact service id from SERVICES and the customer's real name. The SYSTEM then shows the customer a summary with Yes/No buttons; nothing is booked until the customer presses Yes. NEVER say or imply that the appointment is booked, confirmed or sent: just say you are preparing the summary for their confirmation.
 For two people, book one now and tell them to send the second name after.
 Cancel an existing booking: action "cancel" with its booking_id. Move one: action "reschedule" with its booking_id and the new slot.
-"reason" is max 3 neutral words (e.g. "check-up", "pain", "cleaning"), never illnesses or medicines.
+Privacy: never ask for or repeat health, medical, ID, passport or payment details. Do NOT collect a reason for the visit. If the customer writes such details, say a colleague will contact them and use action "handoff".
 
 OUTPUT: only one JSON object, nothing else:
-{"reply":"message to the customer","action":"none|book|cancel|reschedule|handoff","slot":"YYYY-MM-DDTHH:MM","service":"service id","name":"customer full name","reason":"max 3 words","booking_id":"","lang":"el|en|ru"}`;
+{"reply":"message to the customer","action":"none|book|cancel|reschedule|handoff","slot":"YYYY-MM-DDTHH:MM","service":"service id","name":"customer full name","booking_id":"","lang":"el|en|ru"}`;
 }
 
 // ---------- sending with an honest delivery record ----------
@@ -252,7 +279,7 @@ OUTPUT: only one JSON object, nothing else:
 export async function deliver(env, cfg, { to, kind, ref, text, buttons }) {
   const r = buttons ? await wa.sendButtons(env, cfg.wa_phone_id, to, text, buttons) : await wa.sendText(env, cfg.wa_phone_id, to, text);
   await db.logDelivery(env.DB, { client: cfg.id, phone: to, kind, ref, wa_id: r.id, status: r.ok ? "accepted" : "failed", error: r.ok ? null : r.windowClosed ? "window_closed_24h" : String(r.code ?? r.status ?? "error") })
-    .catch((e) => console.log("delivery log error", e.message));
+    .catch((e) => logErr("delivery log error", e));
   return r;
 }
 
@@ -312,7 +339,7 @@ async function propose(env, cfg, phone, out, L, contact, old = null) {
   const service = out.service ? cfg.services.find((s) => s.id === out.service) : old ? cfg.services.find((s) => s.id === old.service) : null;
   if (!service) return { ask: `${pick(T.askService, L)}\n${cfg.services.map((s) => `• ${pick(s.name, L)}`).join("\n")}` };
   const cand = cleanName(out.name) ? out.name : old?.name || contact.name;
-  if (!validName(cand)) return { ask: pick(T.askName, L) };
+  if (!validName(cand) || isSensitive(cand)) return { ask: pick(T.askName, L) }; // also covers a model putting health words into the name field
   const name = cleanName(cand);
   const start = out.slot ? strictLocalToTs(out.slot, cfg.timezone) : null; // strict: whole string, real date, DST-safe
   const slots = await availability(env, cfg, service.minutes, old); // an error propagates: fail closed, nothing is created
@@ -348,14 +375,14 @@ async function onProposalButton(env, cfg, msg, yes, id, L, say, origin) {
   if (p.type === "reschedule" && (!old || old.phone !== phone || !["pending", "confirmed"].includes(old.status))) return closeAndSay(pick(T.nobooking, L));
   let slots;
   try { slots = await availability(env, cfg, service.minutes, old); }
-  catch (e) { console.log("availability error", e.message); return say(pick(T.availFail, L)); } // fail closed; proposal stays open for a retry
+  catch (e) { logErr("availability error", e); return say(pick(T.availFail, L)); } // fail closed; proposal stays open for a retry
   if (!slots.includes(p.start)) return closeAndSay(`${pick(T.taken, L)}\n${slotList(slots, cfg, L)}`);
   const b = { id: crypto.randomUUID(), client: cfg.id, phone, name: p.name, service: service.id, reason: "", start: p.start, end: p.end,
     status: p.type === "reschedule" ? "pending" : cfg.confirm_mode === "owner" ? "pending" : "confirmed" };
   let r;
   const auto = p.type === "reschedule" && cfg.confirm_mode !== "owner";
   try { r = p.type === "book" ? await db.consumeBookProposal(env.DB, p.id, b) : await db.requestReplacement(env.DB, b, old.id, Date.now(), p.id, { auto }); }
-  catch (e) { console.log("proposal transaction failed", e.message); return say(pick(T.retry, L)); } // rolled back: proposal still open, nothing booked
+  catch (e) { logErr("proposal transaction failed", e); return say(pick(T.retry, L)); } // rolled back: proposal still open, nothing booked
   if (!r.ok) {
     const now = await db.getProposal(env.DB, cfg.id, phone, id);
     if (!now || now.status !== "open") return say(pick(T.proposalGone, L)); // a concurrent/duplicate press already used it
@@ -393,7 +420,7 @@ async function finishCreated(env, cfg, b, replaces, origin) {
   const warn = calendar ? "" : "\n⚠️ Δεν γράφτηκε στο Google Calendar. Θα ξαναδοκιμάσει αυτόματα. Αν δεν εμφανιστεί, προσθέστε το χειροκίνητα.";
   if (b.status === "pending") {
     const head = replaces ? `🔁 Αίτημα ΑΛΛΑΓΗΣ ραντεβού (το αρχικό ${human(replaces.start, cfg.timezone, "el")} παραμένει μέχρι να επιβεβαιώσετε)` : "🗓 Νέο αίτημα ραντεβού";
-    await notifyOwner(env, cfg, `${head}\n${name} (+${phone})\n${pick(service.name, "el")}\n${when}${b.reason ? `\nΛόγος: ${b.reason}` : ""}`,
+    await notifyOwner(env, cfg, `${head}\n${name} (+${phone})\n${pick(service.name, "el")}\n${when}`,
       [{ id: `ok:${b.id}`, title: "✅ Επιβεβαίωση" }, { id: `no:${b.id}`, title: "❌ Απόρριψη" }], origin, b.id);
   } else {
     await notifyOwner(env, cfg, `✅ Νέο ραντεβού: ${name} (+${phone}), ${pick(service.name, "el")}, ${when}${warn}`, null, origin, b.id);
@@ -413,7 +440,7 @@ async function syncEvent(env, cfg, b) {
     b.gcal_id = id;
     return true;
   } catch (e) {
-    console.log("calendar sync failed", b.id, e.message);
+    logErr("calendar sync failed", e);
     return false;
   }
 }
@@ -427,7 +454,7 @@ async function dropEvent(env, cfg, b) {
     await db.setBooking(env.DB, b.id, { gcal_id: null });
     return true;
   } catch (e) {
-    console.log("calendar delete failed", b.id, e.message);
+    logErr("calendar delete failed", e);
     return false;
   }
 }
@@ -545,9 +572,12 @@ async function notifyOwner(env, cfg, text, buttons, origin, ref) {
   return r.ok;
 }
 
-async function handoff(env, cfg, phone, lastText, origin) {
+// Hands the conversation to a human. The owner gets ONLY the contact (phone + wa.me link): never a preview or excerpt
+// of what the customer wrote. For a sensitive message the owner is told that nothing was stored.
+async function handoff(env, cfg, phone, origin, sensitive = false) {
   await db.upsertContact(env.DB, cfg.id, phone, { paused: Date.now() });
-  await notifyOwner(env, cfg, `🙋 Ο πελάτης +${phone} θέλει άνθρωπο.\n«${lastText.slice(0, 200)}»\nΑπαντήστε του: https://wa.me/${phone}`, null, origin);
+  const note = sensitive ? "\nΤο μήνυμά του περιείχε προσωπικά/ιατρικά στοιχεία και ΔΕΝ αποθηκεύτηκε. Μιλήστε του απευθείας." : "";
+  await notifyOwner(env, cfg, `🙋 Ο πελάτης +${phone} θέλει να μιλήσει με άνθρωπο.${note}\nΑπαντήστε του: https://wa.me/${phone}`, null, origin);
 }
 
 // ---------- messages from the business owner ----------

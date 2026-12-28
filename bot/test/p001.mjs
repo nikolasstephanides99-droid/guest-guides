@@ -215,7 +215,7 @@ test("NO BUTTON, NO BOOKING: text 'yes', text 'cf:<id>', a button reply with ano
   await say(f, PH, "x", { action: "book", slot: "x", reply: `cf:${id}` });
   for (const b of ["ok:" + id, "no:" + id, "cf:" + id + "x", "cf:", "cf:../../x", "xx:" + id, "CF:" + id]) await press(f, PH, b);
   assert.equal(bookings(f.sqlite).length, 0, "still no booking");
-  f.sqlite.exec("DELETE FROM rate"); // (the per-phone rate limit would otherwise swallow the genuine press after this many messages)
+  f.sqlite.exec("DELETE FROM rate; UPDATE contacts SET paused=0"); // (a uuid-looking text can be flagged and pause the chat; the per-phone rate limit would otherwise swallow the genuine press after this many messages)
   assert.equal(proposals(f.sqlite).find((p) => p.id === id).status, "open", "the proposal is still open and unconsumed");
   // the genuine button is the only thing that works
   await press(f, PH, `cf:${id}`);

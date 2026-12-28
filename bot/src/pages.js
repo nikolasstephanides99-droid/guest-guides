@@ -77,7 +77,7 @@ export async function business(req, env, cfg, url) {
   const changes = await db.activeReplacementNewIds(env.DB, cfg.id); // pending reschedule requests
   const ownerMissed = new Set(failed.filter((d) => d.kind === "owner_notify").map((d) => d.ref));
   const card = (b) => `<div class="c"><div class="t">${esc(human(b.start, cfg.timezone))}${b.status === "pending" ? `<span class="tag">${changes.has(b.id) ? "Αίτημα αλλαγής" : "Αναμονή"}</span>` : ""}${ownerMissed.has(b.id) ? '<span class="tag no">Χωρίς ειδοποίηση</span>' : ""}</div>
-<div>${esc(b.name || "—")} · <a href="tel:+${esc(b.phone)}">+${esc(b.phone)}</a></div><div class="m">${esc(svc(b.service))}${b.reason ? " · " + esc(b.reason) : ""}</div>
+<div>${esc(b.name || "—")} · <a href="tel:+${esc(b.phone)}">+${esc(b.phone)}</a></div><div class="m">${esc(svc(b.service))}</div>
 <form method="post" class="row"><input type="hidden" name="id" value="${esc(b.id)}">${b.status === "pending"
     ? '<button name="act" value="ok">✅ Επιβεβαίωση</button><button class="no" name="act" value="no">❌ Απόρριψη</button>'
     : '<button class="gh" name="act" value="cancel" onclick="return confirm(\'Ακύρωση ραντεβού;\')">Ακύρωση</button>'}</form></div>`;

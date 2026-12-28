@@ -1,4 +1,5 @@
 // WhatsApp Cloud API (Meta). Messages inside the 24h customer window are free.
+import { logErr, safeErr } from "./privacy.js";
 const API = "https://graph.facebook.com/v21.0";
 
 // ok = Meta ACCEPTED the message (it may still fail later: see parseStatuses). id = WhatsApp message id.
@@ -14,10 +15,10 @@ async function send(env, phoneId, payload) {
     });
     body = await r.json().catch(() => ({}));
   } catch (e) {
-    console.log("WA send network error", e.message);
+    logErr("WA send network error", e);
     return { ok: false, id: null, status: 0, code: "network", error: { message: "network error" } };
   }
-  if (!r.ok) console.log("WA send failed", r.status, JSON.stringify(body.error || body));
+  if (!r.ok) console.log("WA send failed", r.status, body.error?.code ?? "", safeErr(body.error?.message ?? "")); // never the whole body: it can echo the number / text
   const code = body.error?.code;
   return { ok: r.ok, id: body.messages?.[0]?.id || null, status: r.status, code, windowClosed: code === 131047, error: body.error };
 }
