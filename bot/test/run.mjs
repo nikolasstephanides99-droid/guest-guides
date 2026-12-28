@@ -56,6 +56,11 @@ assert.equal(sent.length, n);
 const slot = tsToLocal((await brain.availability(env, cfg, 60))[0], tz);
 nextAI = JSON.stringify({ reply: "Στέλνω το αίτημα.", action: "book", slot, service: "cleaning", name: "Μαρία Π.", reason: "καθαρισμός", lang: "el" });
 await brain.onCustomer(env, cfg, wh("35799111111", "Ναι, " + slot, "w2"), "https://bot");
+// P0-01: nothing is booked yet; the customer gets a summary with Yes/No buttons and presses Yes
+assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM bookings").get().n, 0, "no booking before the customer confirms");
+const prop = sent.filter((m) => m.to === "35799111111" && m.type === "interactive").at(-1);
+assert.ok(prop, "proposal with buttons sent");
+await brain.onCustomer(env, cfg, wh("35799111111", "", "w2b", prop.interactive.action.buttons[0].reply.id), "https://bot");
 const owner = sent.find((m) => m.to === cfg.owner_phone && m.type === "interactive");
 assert.ok(owner, "owner notified");
 const bid = owner.interactive.action.buttons[0].reply.id.split(":")[1];

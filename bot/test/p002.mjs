@@ -75,12 +75,21 @@ const rows = (sqlite, q, ...a) => sqlite.prepare(q).all(...a);
 const bk = (sqlite, id) => sqlite.prepare("SELECT * FROM bookings WHERE id=?").get(id);
 const rep = (sqlite, newId) => sqlite.prepare("SELECT * FROM replacements WHERE new_id=?").get(newId);
 
+
+// P0-01: a booking / reschedule proposal is confirmed by the customer's Yes button. Older P0-02 scenarios use this
+// wrapper: it sends the message, then presses Yes on the proposal that message opened (a genuine button reply).
+async function custYes(env, cfg, msg, origin) {
+  await brain.onCustomer(env, cfg, msg, origin);
+  if (msg.button) return;
+  const p = await env.DB.prepare("SELECT id FROM proposals WHERE client=? AND phone=? AND status='open'").bind(cfg.id, msg.from).first();
+  if (p) await brain.onCustomer(env, cfg, parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: cfg.wa_phone_id || "PID" }, messages: [{ from: msg.from, id: "yes-" + nextId(), type: "interactive", interactive: { button_reply: { id: "cf:" + p.id, title: "Yes" } } }] } }] }] })[0], origin);
+}
 // Creates a CONFIRMED booking through the real flow (customer asks, owner approves; in auto mode it is confirmed at once).
 async function bookConfirmed(f, phone = PH, slotIdx = 0, minutes = 60) {
   const { env, cfg, ai, sqlite } = f;
   const before = new Set(rows(sqlite, "SELECT id FROM bookings").map((r) => r.id));
   ai.next = J({ action: "book", slot: await slotAt(env, cfg, slotIdx, minutes), service: "cleaning", name: "Μαρία" });
-  await brain.onCustomer(env, cfg, wh(phone, "κλείσε", nextId()), "https://bot");
+  await custYes(env, cfg, wh(phone, "κλείσε", nextId()), "https://bot");
   const b = rows(sqlite, "SELECT * FROM bookings").find((r) => !before.has(r.id));
   if (b.status === "pending") await brain.onOwner(env, cfg, btn(OWNER, nextId(), `ok:${b.id}`), "https://bot");
   assert.equal(bk(sqlite, b.id).status, "confirmed");
@@ -90,7 +99,7 @@ async function askReschedule(f, oldId, slotIdx, phone = PH, minutes = 60) {
   const { env, cfg, ai, sqlite } = f;
   const before = new Set(rows(sqlite, "SELECT id FROM bookings").map((r) => r.id));
   ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, cfg, slotIdx, minutes), service: "cleaning", name: "Μαρία", reply: "Εντάξει." });
-  await brain.onCustomer(env, cfg, wh(phone, "αλλαγή ώρας", nextId()), "https://bot");
+  await custYes(env, cfg, wh(phone, "αλλαγή ώρας", nextId()), "https://bot");
   return rows(sqlite, "SELECT * FROM bookings").find((r) => !before.has(r.id))?.id;
 }
 const owner = (f, act, id) => brain.onOwner(f.env, f.cfg, btn(OWNER, nextId(), `${act}:${id}`), "https://bot");
@@ -188,7 +197,7 @@ test("customer EXPLICITLY cancels the original: the waiting replacement is cance
   const oldId = await bookConfirmed(f);
   const newId = await askReschedule(f, oldId, 6);
   f.ai.next = J({ action: "cancel", booking_id: oldId, reply: "Ακυρώθηκε." });
-  await brain.onCustomer(f.env, f.cfg, wh(PH, "ακύρωση του αρχικού", nextId()), "https://bot");
+  await custYes(f.env, f.cfg, wh(PH, "ακύρωση του αρχικού", nextId()), "https://bot");
   assert.equal(bk(sqlite, oldId).status, "cancelled");
   assert.equal(bk(sqlite, newId).status, "cancelled");
   assert.equal(rep(sqlite, newId).status, "void");
@@ -202,7 +211,7 @@ test("customer cancels the REPLACEMENT request itself: the original is untouched
   const oldId = await bookConfirmed(f);
   const newId = await askReschedule(f, oldId, 6);
   f.ai.next = J({ action: "cancel", booking_id: newId, reply: "Ακυρώθηκε." });
-  await brain.onCustomer(f.env, f.cfg, wh(PH, "ακύρωση της αλλαγής", nextId()), "https://bot");
+  await custYes(f.env, f.cfg, wh(PH, "ακύρωση της αλλαγής", nextId()), "https://bot");
   assert.equal(bk(sqlite, newId).status, "cancelled");
   assert.equal(bk(sqlite, oldId).status, "confirmed");
   assert.equal(rep(sqlite, newId).status, "void");
@@ -212,15 +221,22 @@ test("CONCURRENT replacement requests: at most one active request per original, 
   const f = fresh(); const { env, cfg, ai, sqlite } = f;
   const oldId = await bookConfirmed(f);
   const slotA = await slotAt(env, cfg, 6), slotB = await slotAt(env, cfg, 8);
-  let n = 0; // the two requests ask for two DIFFERENT slots (adjacent, not overlapping)
+  let n = 0; // the two messages ask for two DIFFERENT slots (adjacent, not overlapping)
   ai.next = () => J({ action: "reschedule", booking_id: oldId, slot: n++ === 0 ? slotA : slotB, service: "cleaning", name: "Μαρία", reply: "Εντάξει." });
-  await Promise.all([
-    brain.onCustomer(env, cfg, wh(PH, "A-MSG αλλαγή", nextId()), "https://bot"),
-    brain.onCustomer(env, cfg, wh(PH, "B-MSG αλλαγή", nextId()), "https://bot"),
-  ]);
+  const openId = () => rows(sqlite, "SELECT id FROM proposals WHERE status='open'")[0]?.id;
+  await brain.onCustomer(env, cfg, wh(PH, "A-MSG αλλαγή", nextId()), "https://bot");
+  const first = openId();
+  await brain.onCustomer(env, cfg, wh(PH, "B-MSG αλλαγή", nextId()), "https://bot"); // newer proposal replaces the older one
+  assert.notEqual(openId(), first);
+  assert.equal(rows(sqlite, "SELECT status FROM proposals WHERE id=?", first)[0].status, "cancelled");
+  await brain.onCustomer(env, cfg, btn(PH, nextId(), `cf:${first}`), "https://bot"); // the stale button does nothing
+  assert.equal(rows(sqlite, "SELECT * FROM replacements").length, 0);
+  await brain.onCustomer(env, cfg, btn(PH, nextId(), `cf:${openId()}`), "https://bot");
   assert.equal(rows(sqlite, "SELECT * FROM replacements WHERE old_id=? AND status='active'", oldId).length, 1);
   assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE status='pending'").length, 1, "no orphan pending replacement");
   assert.equal(bk(sqlite, oldId).status, "confirmed");
+  ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, cfg, 10), service: "cleaning", name: "Μαρία" });
+  await brain.onCustomer(env, cfg, wh(PH, "C-MSG αλλαγή", nextId()), "https://bot");
   assert.ok(textsTo(PH).some((t) => /ήδη αίτημα αλλαγής/.test(t)));
   // database-level race: two simultaneous requests for the same original -> exactly one wins, no orphan booking
   const rid = await bookConfirmed(f, PH2, 20);
@@ -288,7 +304,7 @@ test("OVERLAP with the original: allowed (only the original is excluded); overla
   assert.equal(without.has(overlapSlot), false, "without exclusion it is blocked");
   // request the overlapping slot
   f.ai.next = J({ action: "reschedule", booking_id: oldId, slot: tsToLocal(overlapSlot, cfg.timezone), service: "cleaning", name: "Μαρία" });
-  await brain.onCustomer(env, cfg, wh(PH, "λίγο αργότερα", nextId()), "https://bot");
+  await custYes(env, cfg, wh(PH, "λίγο αργότερα", nextId()), "https://bot");
   const nu = rows(sqlite, "SELECT * FROM bookings WHERE status='pending'")[0];
   assert.ok(nu, "overlapping replacement accepted"); assert.equal(nu.start, overlapSlot);
   await owner(f, "ok", nu.id);
@@ -299,7 +315,7 @@ test("OVERLAP with the original: allowed (only the original is excluded); overla
   const mine = await bookConfirmed(f, "35799333333", 14);
   const clash = tsToLocal(other.start, cfg.timezone);
   f.ai.next = J({ action: "reschedule", booking_id: mine, slot: clash, service: "cleaning", name: "Μαρία" });
-  await brain.onCustomer(env, cfg, wh("35799333333", "στην ίδια ώρα", nextId()), "https://bot");
+  await custYes(env, cfg, wh("35799333333", "στην ίδια ώρα", nextId()), "https://bot");
   assert.equal(bk(sqlite, mine).status, "confirmed", "original untouched");
   assert.equal(rows(sqlite, "SELECT * FROM replacements WHERE old_id=?", mine).filter((r) => r.status === "active").length, 0, "failed request must not leave an active request");
   assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE start=? AND status IN ('pending','confirmed')", other.start).length, 1);
@@ -370,18 +386,18 @@ test("CROSS-TENANT: another business or another customer cannot create, approve,
   const A = { ...BASE, id: "clinic-a", wa_phone_id: "PID", owner_phone: "35799000001" };
   const B = { ...BASE, id: "clinic-b", wa_phone_id: "PID", owner_phone: "35799000002" };
   ai.next = J({ action: "book", slot: await slotAt(env, A), service: "cleaning", name: "Μαρία" });
-  await brain.onCustomer(env, A, wh(PH, "κλείσε", nextId()), "https://bot");
+  await custYes(env, A, wh(PH, "κλείσε", nextId()), "https://bot");
   const oldId = rows(sqlite, "SELECT * FROM bookings WHERE client='clinic-a'")[0].id;
   await brain.onOwner(env, A, btn("35799000001", nextId(), `ok:${oldId}`), "https://bot");
   assert.equal(bk(sqlite, oldId).status, "confirmed");
   // same phone writes to business B and names A's booking id
   ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, B, 6), service: "cleaning", name: "Μαρία" });
-  await brain.onCustomer(env, B, wh(PH, "αλλαγή", nextId()), "https://bot");
+  await custYes(env, B, wh(PH, "αλλαγή", nextId()), "https://bot");
   assert.equal(rows(sqlite, "SELECT * FROM replacements").length, 0);
   assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE client='clinic-b'").length, 0);
   // a different customer of A cannot move PH's booking
   ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, A, 6), service: "cleaning", name: "x" });
-  await brain.onCustomer(env, A, wh(PH2, "αλλαγή", nextId()), "https://bot");
+  await custYes(env, A, wh(PH2, "αλλαγή", nextId()), "https://bot");
   assert.equal(rows(sqlite, "SELECT * FROM replacements").length, 0);
   // db level
   const mk = (id, client, phone, startTs) => ({ id, client, phone, name: "n", service: "cleaning", reason: "", start: startTs, end: startTs + 3600e3, status: "pending" });
@@ -390,7 +406,7 @@ test("CROSS-TENANT: another business or another customer cannot create, approve,
   assert.equal((await db.requestReplacement(env.DB, mk("n2", "clinic-a", PH2, far), oldId)).ok, false);
   assert.equal(rows(sqlite, "SELECT * FROM bookings WHERE id IN ('n1','n2')").length, 0, "no orphan booking either");
   // a real request in A cannot be decided by B's owner
-  const newId = await (async () => { ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, A, 6), service: "cleaning", name: "Μαρία" }); await brain.onCustomer(env, A, wh(PH, "αλλαγή", nextId()), "https://bot"); return rows(sqlite, "SELECT * FROM replacements")[0].new_id; })();
+  const newId = await (async () => { ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, A, 6), service: "cleaning", name: "Μαρία" }); await custYes(env, A, wh(PH, "αλλαγή", nextId()), "https://bot"); return rows(sqlite, "SELECT * FROM replacements")[0].new_id; })();
   await brain.onOwner(env, B, btn("35799000002", nextId(), `ok:${newId}`), "https://bot");
   await brain.onOwner(env, B, btn("35799000002", nextId(), `no:${newId}`), "https://bot");
   assert.equal(rep(sqlite, newId).status, "active");
@@ -412,7 +428,7 @@ test("a reschedule of a cancelled / unknown booking never creates anything; owne
   await brain.cancel(env, cfg, bk(sqlite, oldId), "business");
   const before = rows(sqlite, "SELECT * FROM bookings").length;
   f.ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, cfg, 9), service: "cleaning", name: "Μαρία" });
-  await brain.onCustomer(env, cfg, wh(PH, "ξανά", nextId()), "https://bot");
+  await custYes(env, cfg, wh(PH, "ξανά", nextId()), "https://bot");
   assert.equal(rows(sqlite, "SELECT * FROM bookings").length, before);
   void newId;
 });
@@ -492,7 +508,7 @@ test("CALENDAR identity: an unrelated event with the SAME start/end as the origi
   // a request for the blocked slot is refused as taken and leaves nothing behind
   events.set("someoneelse", { start: ev.start, end: ev.end });
   f.ai.next = J({ action: "reschedule", booking_id: oldId, slot: tsToLocal(old.start, cfg.timezone), service: "cleaning", name: "Μαρία" });
-  await brain.onCustomer(env, cfg, wh(PH, "ίδια ώρα", nextId()), "https://bot");
+  await custYes(env, cfg, wh(PH, "ίδια ώρα", nextId()), "https://bot");
   assert.equal(rows(sqlite, "SELECT * FROM replacements").length, 0);
   assert.equal(bk(sqlite, oldId).status, "confirmed");
   assert.match(lastTo(PH), /δεν είναι πλέον ελεύθερη/);
@@ -514,7 +530,7 @@ test("CALENDAR read failure or too many events while moving: fails safely (clear
     const before = snapshot(sqlite);
     f.mode.list = mode;
     f.ai.next = J({ action: "reschedule", booking_id: oldId, slot: await slotAt(env, cfg, 6).catch(() => "2030-01-01T10:00"), service: "cleaning", name: "Μαρία" });
-    await brain.onCustomer(env, cfg, wh(PH, "αλλαγή", nextId()), "https://bot");
+    await custYes(env, cfg, wh(PH, "αλλαγή", nextId()), "https://bot");
     assert.match(lastTo(PH), /τεχνικό πρόβλημα/, mode);
     assert.equal(snapshot(sqlite), before, `nothing changed (${mode})`);
     assert.ok((await db.getContact(env.DB, cfg.id, PH)).paused, "handed to a human");
@@ -574,7 +590,7 @@ test("NO CHAINS: a waiting replacement cannot itself be rescheduled (A confirmed
   const before = snapshot(sqlite);
   // through the customer conversation
   f.ai.next = J({ action: "reschedule", booking_id: B, slot: await slotAt(env, cfg, 12), service: "cleaning", name: "Μαρία" });
-  await brain.onCustomer(env, cfg, wh(PH, "άλλη αλλαγή", nextId()), "https://bot");
+  await custYes(env, cfg, wh(PH, "άλλη αλλαγή", nextId()), "https://bot");
   assert.match(lastTo(PH), /ήδη αίτημα αλλαγής σε αναμονή/);
   assert.equal(snapshot(sqlite), before, "nothing created");
   // directly at database level (does not rely on the brain's pre-check)
@@ -655,7 +671,7 @@ async function bookPending(f, phone = PH, slotIdx = 0) {
   const { env, cfg, ai, sqlite } = f;
   const before = new Set(rows(sqlite, "SELECT id FROM bookings").map((r) => r.id));
   ai.next = J({ action: "book", slot: await slotAt(env, cfg, slotIdx), service: "cleaning", name: "Μαρία" });
-  await brain.onCustomer(env, cfg, wh(phone, "κλείσε", nextId()), "https://bot");
+  await custYes(env, cfg, wh(phone, "κλείσε", nextId()), "https://bot");
   const b = rows(sqlite, "SELECT * FROM bookings").find((r) => !before.has(r.id));
   assert.equal(b.status, "pending");
   return b.id;

@@ -226,6 +226,92 @@ test("final P0-02 fix on real D1: changes() gates the 2nd INSERT; a pre-existing
   assert.deepEqual(await db.requestReplacement(DB, mk(`ok${i}`, start + 72 * H, "pending"), oid, ts), { ok: true });
 });
 
+const pst = async (id) => (await DB.prepare("SELECT status FROM proposals WHERE id=?").bind(id).first())?.status;
+const newProposal = async (type, startTs, phone = "35799111111", originalId = null) =>
+  db.createProposal(DB, { client: cfg.id, phone, type, service: "cleaning", name: "Μαρία Π.", start: startTs, end: startTs + H, original_id: originalId });
+const bookingFor = (id, startTs, phone = "35799111111", status = "pending") => ({ ...mk(id, startTs, status, phone), name: "Μαρία Π." });
+
+test("P0-01 on real D1: consuming a proposal and creating the booking is one transaction (fault => both rolled back, retry works, single use, expiry, field match)", async () => {
+  const i = ++k, start = base + (5000 + i * 8) * H, ph = `3579977${String(i).padStart(4, "0")}`;
+  const pid = await newProposal("book", start, ph);
+  const b = bookingFor(`pb${i}`, start, ph);
+  const before = await snapshot();
+  const prop0 = JSON.stringify((await DB.prepare("SELECT * FROM proposals WHERE id=?").bind(pid).first()));
+  // a failure after the booking insert rolls the booking back, the proposal stays open
+  const bad = { prepare: (q) => DB.prepare(q), batch: (l) => DB.batch([...l, DB.prepare("INSERT INTO nonexistent_table VALUES (1)")]) };
+  await assert.rejects(db.consumeBookProposal(bad, pid, b), /nonexistent_table|D1_ERROR/);
+  assert.equal(await snapshot(), before, "no booking left behind");
+  assert.equal(JSON.stringify(await DB.prepare("SELECT * FROM proposals WHERE id=?").bind(pid).first()), prop0, "proposal untouched (still open)");
+  // different fields than the proposal => refused (the booking must be exactly what the customer was shown)
+  assert.equal((await db.consumeBookProposal(DB, pid, { ...b, start: start + H, end: start + 2 * H })).ok, false);
+  assert.equal((await db.consumeBookProposal(DB, pid, { ...b, name: "Άλλο Όνομα" })).ok, false);
+  assert.equal((await db.consumeBookProposal(DB, pid, { ...b, client: "other-biz" })).ok, false);
+  assert.equal((await db.consumeBookProposal(DB, pid, { ...b, phone: "35799000999" })).ok, false);
+  assert.equal(await snapshot(), before);
+  // expired proposal: refused
+  assert.equal((await db.consumeBookProposal(DB, pid, b, Date.now() + 16 * 60e3)).ok, false);
+  assert.equal(await snapshot(), before);
+  // success: booking + consumed together; a second press / replay does nothing more
+  assert.deepEqual(await db.consumeBookProposal(DB, pid, b), { ok: true });
+  assert.deepEqual([await st(b.id), await pst(pid)], ["pending", "consumed"]);
+  assert.equal((await db.consumeBookProposal(DB, pid, { ...b, id: `pb${i}-2` })).ok, false, "single use");
+  assert.equal(await st(`pb${i}-2`), undefined);
+});
+
+test("P0-01 on real D1: concurrent consume of one proposal => one booking; two proposals for one slot => one booking, the loser's proposal stays open for the caller to cancel", async () => {
+  const i = ++k, start = base + (6000 + i * 8) * H;
+  const pid = await newProposal("book", start, `3579966${String(i).padStart(4, "0")}`);
+  const mkb = (n) => bookingFor(`cc${i}-${n}`, start, `3579966${String(i).padStart(4, "0")}`);
+  const rs = await Promise.all([1, 2, 3, 4].map((n) => db.consumeBookProposal(DB, pid, mkb(n))));
+  assert.equal(rs.filter((r) => r.ok).length, 1);
+  assert.equal((await DB.prepare("SELECT COUNT(*) n FROM bookings WHERE id LIKE ?").bind(`cc${i}-%`).first()).n, 1);
+  // two customers, same slot
+  const s2 = base + (7000 + i * 8) * H, pa = "35799551111", pb = "35799552222";
+  const p1 = await newProposal("book", s2, pa), p2 = await newProposal("book", s2, pb);
+  const r2 = await Promise.all([db.consumeBookProposal(DB, p1, bookingFor(`sa${i}`, s2, pa)), db.consumeBookProposal(DB, p2, bookingFor(`sb${i}`, s2, pb))]);
+  assert.equal(r2.filter((r) => r.ok).length, 1, "the slot is given once");
+  const loserP = r2[0].ok ? p2 : p1;
+  assert.equal(await pst(loserP), "open", "nothing was consumed for the loser");
+  assert.equal(await db.closeProposal(DB, cfg.id, r2[0].ok ? pb : pa, loserP, "cancelled"), true);
+});
+
+test("P0-01 on real D1: createProposal replaces the older open proposal atomically; one open per customer is a DB constraint; wrong tenant/phone sees nothing", async () => {
+  const i = ++k, ph = `3579944${String(i).padStart(4, "0")}`, start = base + (8000 + i * 8) * H;
+  const a = await newProposal("book", start, ph), b2 = await newProposal("book", start + 2 * H, ph);
+  assert.deepEqual([await pst(a), await pst(b2)], ["cancelled", "open"]);
+  await assert.rejects(DB.prepare("INSERT INTO proposals (id,client,phone,type,service,name,start,end,original_id,status,ts,expires_at) VALUES ('dupopen',?,?,'book','cleaning','Μαρία',1,2,NULL,'open',1,2)").bind(cfg.id, ph).run(), /UNIQUE|constraint|D1_ERROR/);
+  assert.equal(await db.getProposal(DB, cfg.id, "35799000000", b2), null, "other phone");
+  assert.equal(await db.getProposal(DB, "other-biz", ph, b2), null, "other tenant");
+  assert.equal(await db.closeProposal(DB, cfg.id, "35799000000", b2, "cancelled"), false);
+  assert.equal(await pst(b2), "open");
+  // 40 concurrent creations for one customer: exactly one stays open
+  await Promise.all(Array.from({ length: 12 }, (_, n) => newProposal("book", start + (4 + n) * H, ph)));
+  assert.equal((await DB.prepare("SELECT COUNT(*) n FROM proposals WHERE phone=? AND status='open'").bind(ph).first()).n, 1);
+});
+
+test("P0-01 + P0-02 on real D1: a reschedule proposal is consumed together with the replacement booking and its request (fault => nothing; slot taken => proposal untouched)", async () => {
+  const i = ++k, ph = `3579933${String(i).padStart(4, "0")}`, o = `po${i}`, s0 = base + (9000 + i * 12) * H, s1 = s0 + 5 * H;
+  await db.addBooking(DB, bookingFor(o, s0, ph, "confirmed"));
+  const pid = await newProposal("reschedule", s1, ph, o);
+  const nb = bookingFor(`pn${i}`, s1, ph);
+  const before = await snapshot();
+  const bad = { prepare: (q) => DB.prepare(q), batch: (l) => DB.batch([...l, DB.prepare("INSERT INTO nonexistent_table VALUES (1)")]) };
+  await assert.rejects(db.requestReplacement(bad, nb, o, Date.now(), pid), /nonexistent_table|D1_ERROR/);
+  assert.equal(await snapshot(), before); assert.equal(await pst(pid), "open");
+  // someone else takes the slot first: nothing is created, nothing consumed
+  await db.addBooking(DB, bookingFor(`taker${i}`, s1, "35799000777", "confirmed"));
+  const mid = await snapshot();
+  assert.equal((await db.requestReplacement(DB, nb, o, Date.now(), pid)).ok, false);
+  assert.equal(await snapshot(), mid); assert.equal(await pst(pid), "open");
+  await DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=?").bind(`taker${i}`).run();
+  // a proposal for ANOTHER original / another slot cannot be used
+  assert.equal((await db.requestReplacement(DB, { ...nb, start: s1 + H, end: s1 + 2 * H }, o, Date.now(), pid)).ok, false);
+  assert.equal((await db.requestReplacement(DB, nb, `other-orig${i}`, Date.now(), pid)).ok, false);
+  assert.deepEqual(await db.requestReplacement(DB, nb, o, Date.now(), pid), { ok: true });
+  assert.deepEqual([await st(o), await st(nb.id), await rs(nb.id), await pst(pid)], ["confirmed", "pending", "active", "consumed"]);
+  assert.equal((await db.requestReplacement(DB, { ...nb, id: `pn${i}-b` }, o, Date.now(), pid)).ok, false, "single use");
+});
+
 test("RACE: approve / reject / customer-cancel / owner-cancel / expire running together never leave a partial state (60 rounds)", async () => {
   const ops = {
     approve: (s) => brain.confirm(env, cfg, { id: s.newId, client: cfg.id, phone: "35799111111", service: "cleaning", start: 0 }),

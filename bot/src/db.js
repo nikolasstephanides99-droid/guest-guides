@@ -2,6 +2,10 @@
 // Raw chat text lives in `messages` and is deleted after RETENTION_DAYS.
 
 export const SCHEMA = [
+  // P0-01: a customer's booking/reschedule proposal. Structured data only (no free text). Opened by the code after
+  // validation, consumed exactly once by the customer's own button press. One open proposal per customer (DB-enforced).
+  `CREATE TABLE IF NOT EXISTS proposals (id TEXT PRIMARY KEY, client TEXT NOT NULL, phone TEXT NOT NULL, type TEXT NOT NULL, service TEXT NOT NULL, name TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, original_id TEXT, status TEXT NOT NULL, ts INTEGER NOT NULL, expires_at INTEGER NOT NULL)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS proposals_one_open ON proposals (client, phone) WHERE status='open'`,
   `CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, client TEXT, phone TEXT, role TEXT, text TEXT, wa_id TEXT UNIQUE, ts INTEGER)`,
   `CREATE INDEX IF NOT EXISTS messages_cp ON messages (client, phone, ts)`,
   `CREATE TABLE IF NOT EXISTS contacts (client TEXT, phone TEXT, name TEXT, lang TEXT, paused INTEGER DEFAULT 0, last_in INTEGER, PRIMARY KEY (client, phone))`,
@@ -64,16 +68,16 @@ export async function upsertContact(db, client, phone, fields) {
 // Atomic: one statement inserts the booking only if no pending/confirmed booking of this client overlaps it.
 // Returns false when the slot is already taken (two customers racing for the same time: exactly one wins).
 // excludeId: the customer's own booking that this one replaces; it must not block its own replacement.
-const insertBookingStmt = (db, b, excludeId = null, mustReplace = null, created = now()) =>
+const insertBookingStmt = (db, b, excludeId = null, mustReplace = null, created = now(), gate = null) =>
   db
     .prepare(`INSERT INTO bookings (id, client, phone, name, service, reason, start, end, status, gcal_id, created)
       SELECT ?,?,?,?,?,?,?,?,?,?,?
       WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE client=? AND status IN ('pending','confirmed') AND start<? AND end>? AND id IS NOT ?)
       AND (? IS NULL OR (EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND phone=? AND status IN ('pending','confirmed'))
         AND NOT EXISTS (SELECT 1 FROM replacements WHERE new_id=? AND status='active')
-        AND NOT EXISTS (SELECT 1 FROM bookings WHERE id=?)))`)
+        AND NOT EXISTS (SELECT 1 FROM bookings WHERE id=?)))${gate ? ` AND ${gate.sql}` : ""}`)
     .bind(b.id, b.client, b.phone, b.name, b.service, b.reason, b.start, b.end, b.status, b.gcal_id || null, created, b.client, b.end, b.start, excludeId,
-      mustReplace, mustReplace, b.client, b.phone, mustReplace, b.id);
+      mustReplace, mustReplace, b.client, b.phone, mustReplace, b.id, ...(gate ? gate.args : []));
 export async function addBooking(db, b, excludeId = null) {
   const r = await insertBookingStmt(db, b, excludeId).run();
   return r.meta.changes > 0;
@@ -100,11 +104,12 @@ export const REPLACEMENT_TTL_MS = 24 * 3600e3;
 //  - a booking that is itself a WAITING replacement can never be rescheduled again (no chains A->B->C): the
 //    insert refuses it inside the same transaction.
 // Returns { ok } or { ok:false, reason: 'taken' | 'open' | 'nested' }.
-export async function requestReplacement(db, b, oldId, ts = now()) {
+export async function requestReplacement(db, b, oldId, ts = now(), proposalId = null) {
   let res;
+  const gate = proposalId ? proposalGate(proposalId, b, "reschedule", ts, oldId) : null;
   try {
     res = await db.batch([
-      insertBookingStmt(db, b, oldId, oldId, ts),
+      insertBookingStmt(db, b, oldId, oldId, ts, gate),
       // The request is created only for the row the FIRST statement just inserted: same id, client, phone, times
       // and creation timestamp. A pre-existing booking (another business, another customer, or a replayed id)
       // can never match, even when the first statement inserted nothing. `changes()` (rows written by the statement
@@ -114,12 +119,16 @@ export async function requestReplacement(db, b, oldId, ts = now()) {
         .prepare(`INSERT INTO replacements (new_id, old_id, client, phone, status, ts, expires_at)
           SELECT ?,?,?,?, 'active', ?, ? WHERE EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND phone=? AND status='pending' AND start=? AND end=? AND created=?) AND changes()=1`)
         .bind(b.id, oldId, b.client, b.phone, ts, ts + REPLACEMENT_TTL_MS, b.id, b.client, b.phone, b.start, b.end, ts),
+      // with a proposal: it is consumed in the same transaction, and only if the request row was just written
+      ...(proposalId ? [consumeStmt(db, b.client, b.phone, proposalId, ts)] : []),
     ]);
   } catch (e) {
     if (/UNIQUE|constraint/i.test(String(e.message))) return { ok: false, reason: "open" };
     throw e;
   }
-  if (res[0].meta.changes === 1 && res[1].meta.changes === 1) return { ok: true };
+  const ch = res.map((r) => r.meta.changes);
+  if (ch[0] === 1 && ch[1] === 1 && (!proposalId || ch[2] === 1)) return { ok: true };
+  if (ch[0] === 1 || ch[1] === 1 || ch[2] === 1) throw new Error("replacement request inconsistent: " + ch.join(","));
   if (await db.prepare(`SELECT 1 x FROM replacements WHERE new_id=? AND status='active'`).bind(oldId).first()) return { ok: false, reason: "nested" };
   return { ok: false, reason: "taken" };
 }
@@ -347,6 +356,49 @@ export async function conversations(db, client) {
 }
 
 // Hourly cleanup: chats older than retention; finished bookings older than retention.
+// ---------- P0-01 proposals ----------
+export const PROPOSAL_TTL_MS = 15 * 60e3;
+// The booking about to be created must match the open proposal field by field (and be unexpired, for this tenant + phone).
+const proposalGate = (id, b, type, ts, originalId = null) => ({
+  sql: `EXISTS (SELECT 1 FROM proposals WHERE id=? AND client=? AND phone=? AND type=? AND status='open' AND expires_at>? AND service=? AND name=? AND start=? AND end=? AND COALESCE(original_id,'')=?)`,
+  args: [id, b.client, b.phone, type, ts, b.service, b.name, b.start, b.end, originalId || ""],
+});
+// Marks the proposal consumed, but only if the statement that ran just before (the booking / request insert) wrote a row.
+const consumeStmt = (db, client, phone, id, ts) =>
+  db.prepare(`UPDATE proposals SET status='consumed' WHERE id=? AND client=? AND phone=? AND status='open' AND expires_at>? AND changes()=1`).bind(id, client, phone, ts);
+
+// One transaction: any older open proposal of this customer is cancelled, then the new one is opened.
+export async function createProposal(db, p, ts = now()) {
+  const id = crypto.randomUUID(); // unpredictable; the button id is derived from it
+  await db.batch([
+    db.prepare(`UPDATE proposals SET status='cancelled' WHERE client=? AND phone=? AND status='open'`).bind(p.client, p.phone),
+    db.prepare(`INSERT INTO proposals (id, client, phone, type, service, name, start, end, original_id, status, ts, expires_at) VALUES (?,?,?,?,?,?,?,?,?, 'open', ?, ?)`)
+      .bind(id, p.client, p.phone, p.type, p.service, p.name, p.start, p.end, p.original_id || null, ts, ts + PROPOSAL_TTL_MS),
+  ]);
+  return id;
+}
+// Scoped to tenant AND verified sender: another tenant's or another customer's proposal is simply not found.
+export async function getProposal(db, client, phone, id) {
+  return db.prepare(`SELECT * FROM proposals WHERE client=? AND phone=? AND id=?`).bind(client, phone, id).first();
+}
+// open -> cancelled | expired. True only for the call that closed it.
+export async function closeProposal(db, client, phone, id, to) {
+  const r = await db.prepare(`UPDATE proposals SET status=? WHERE id=? AND client=? AND phone=? AND status='open'`).bind(to, id, client, phone).run();
+  return r.meta.changes === 1;
+}
+// Consume + create a NEW booking in one transaction. Either both happen or neither (a failure rolls both back, the
+// proposal stays open and the customer can press the button again). Returns { ok } or { ok:false, reason:'taken' }.
+export async function consumeBookProposal(db, proposalId, b, ts = now()) {
+  const res = await db.batch([
+    insertBookingStmt(db, b, null, null, ts, proposalGate(proposalId, b, "book", ts)),
+    consumeStmt(db, b.client, b.phone, proposalId, ts),
+  ]);
+  const ch = res.map((r) => r.meta.changes);
+  if (ch[0] === 1 && ch[1] === 1) return { ok: true };
+  if (ch[0] === 1 || ch[1] === 1) throw new Error("proposal consume inconsistent: " + ch.join(","));
+  return { ok: false, reason: "taken" };
+}
+
 export async function purge(db, retentionDays) {
   const cut = now() - retentionDays * 864e5;
   await db.batch([
@@ -356,6 +408,7 @@ export async function purge(db, retentionDays) {
     db.prepare(`DELETE FROM deliveries WHERE ts<?`).bind(cut),
     db.prepare(`DELETE FROM replacements WHERE ts<? AND status<>'active'`).bind(cut),
     db.prepare(`DELETE FROM rate WHERE ts<?`).bind(now() - 2 * 864e5),
+    db.prepare(`DELETE FROM proposals WHERE expires_at<?`).bind(now() - 864e5), // expired/closed proposals are not kept
   ]);
 }
 

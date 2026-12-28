@@ -21,6 +21,14 @@ const T = {
   isChange: { el: "Αυτό είναι ήδη αίτημα αλλαγής σε αναμονή και δεν μπορεί να αλλάξει ξανά. Περιμένετε την απάντηση της επιχείρησης ή ακυρώστε το αίτημα.", en: "That is already a change request waiting for an answer and cannot be changed again. Wait for the business to reply or cancel the request.", ru: "Это уже запрос на перенос, ожидающий ответа, его нельзя изменить снова. Дождитесь ответа бизнеса или отмените запрос." },
   rejectedCascade: { el: "Δυστυχώς αυτή η ώρα δεν είναι διαθέσιμη, οπότε ακυρώθηκε και το αίτημα αλλαγής. Θέλετε να επιλέξουμε άλλη;", en: "Sorry, that time is not available, so the change request was cancelled too. Shall we pick another?", ru: "К сожалению, это время недоступно, поэтому запрос на перенос тоже отменён. Выберем другое?" },
   changeClosed: { el: "Το αίτημα αλλαγής ραντεβού έκλεισε. Αν χρειάζεστε ραντεβού, γράψτε μας για να βρούμε ώρα.", en: "The appointment change request is closed. If you need an appointment, write to us and we will find a time.", ru: "Запрос на перенос закрыт. Если вам нужна запись, напишите нам, и мы подберём время." },
+  askService: { el: "Για ποια υπηρεσία θέλετε ραντεβού;", en: "Which service would you like to book?", ru: "На какую услугу хотите записаться?" },
+  askName: { el: "Παρακαλώ γράψτε το ονοματεπώνυμό σας για να κάνουμε το ραντεβού.", en: "Please write your full name so we can make the appointment.", ru: "Пожалуйста, напишите ваше имя и фамилию для записи." },
+  askTime: { el: "Ποια μέρα και ώρα προτιμάτε; Ελεύθερες ώρες:", en: "Which day and time do you prefer? Free times:", ru: "Какой день и время вам удобны? Свободное время:" },
+  proposalGone: { el: "Αυτή η πρόταση δεν ισχύει πια (έχει ήδη απαντηθεί, λήξει ή αντικατασταθεί). Γράψτε μας αν θέλετε να ξαναπροσπαθήσουμε.", en: "This proposal is no longer valid (already answered, expired or replaced). Write to us if you want to try again.", ru: "Это предложение больше не действует (уже обработано, истекло или заменено). Напишите нам, чтобы попробовать снова." },
+  proposalExpired: { el: "Η πρόταση έληξε (ισχύει 15 λεπτά). Γράψτε μας για να ξεκινήσουμε ξανά.", en: "The proposal expired (it is valid for 15 minutes). Write to us to start again.", ru: "Предложение истекло (действует 15 минут). Напишите нам, чтобы начать заново." },
+  proposalDeclined: { el: "Εντάξει, δεν έγινε καμία αλλαγή. Πείτε μου ποια ώρα προτιμάτε.", en: "OK, nothing was booked or changed. Tell me which time you prefer.", ru: "Хорошо, ничего не записано и не изменено. Скажите, какое время вам удобно." },
+  retry: { el: "Δεν ολοκληρώθηκε λόγω προσωρινού προβλήματος. Δεν έγινε καμία αλλαγή. Πατήστε ξανά το κουμπί.", en: "This could not be completed because of a temporary problem. Nothing was changed. Please press the button again.", ru: "Не удалось завершить из-за временной проблемы. Ничего не изменено. Нажмите кнопку ещё раз." },
+  availFail: { el: "Δεν μπόρεσα να ελέγξω τη διαθεσιμότητα αυτή τη στιγμή. Δεν έγινε κράτηση. Πατήστε ξανά το κουμπί σε λίγο.", en: "I could not check availability right now. Nothing was booked. Please press the button again in a moment.", ru: "Сейчас не удалось проверить доступность. Запись не создана. Нажмите кнопку ещё раз чуть позже." },
   stale: { el: "Η κατάσταση του ραντεβού μόλις άλλαξε. Παρακαλώ ελέγξτε τα ραντεβού σας και ξαναδοκιμάστε.", en: "The appointment status has just changed. Please check your appointments and try again.", ru: "Статус записи только что изменился. Проверьте свои записи и попробуйте снова." },
   nobooking: { el: "Δεν βρήκα το ραντεβού που αναφέρετε. Θα σας απαντήσει κάποιος από την επιχείρηση.", en: "I could not find that appointment. Someone from the business will reply to you.", ru: "Я не нашёл эту запись. Сотрудник вам ответит." },
   slow: { el: "Λάβαμε πολλά μηνύματα σε λίγη ώρα. Παρακαλώ δοκιμάστε ξανά σε λίγα λεπτά.", en: "We received many messages in a short time. Please try again in a few minutes.", ru: "Мы получили слишком много сообщений. Пожалуйста, попробуйте снова через несколько минут." },
@@ -71,6 +79,11 @@ export async function onCustomer(env, cfg, msg, origin) {
     return;
   }
 
+  // P0-01: the ONLY way a proposal is confirmed or declined is a genuine interactive button reply. Plain text that
+  // looks like a button id, the model, and the owner's buttons (ok:/no:) never reach this path.
+  const pm = /^(cf|cx):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(msg.button || "");
+  if (pm) { await onProposalButton(env, cfg, msg, pm[1] === "cf", pm[2], lang, say, origin); return; }
+
   // The disclosure promises that typing "human" works: never leave that to the model.
   if (HUMAN.test(msg.text)) {
     if (!before) await say(pick(cfg.ai_disclosure, lang));
@@ -102,22 +115,19 @@ export async function onCustomer(env, cfg, msg, origin) {
 
   try {
   if (action === "book") {
-    const r = await requestBooking(env, cfg, phone, out, L, contact, origin);
-    if (!r.ok) reply = `${pick(T.taken, L)}\n${slotsForCustomer(r.slots || slots, cfg.timezone, L)}`;
-    else if (r.pending) reply = `${reply ? reply + "\n\n" : ""}${pick(T.pending, L)}`;
+    const r = await propose(env, cfg, phone, out, L, contact, null);
+    if (r.ask) reply = `${before ? "" : pick(cfg.ai_disclosure, L) + "\n\n"}${r.ask}`; // missing / invalid details: ask, create nothing
+    else { if (!before) await say(pick(cfg.ai_disclosure, L)); reply = ""; return; } // summary + buttons already sent
   } else if (action === "reschedule" && out.booking_id) {
     const old = await db.getBooking(DB, out.booking_id);
     if (!old || old.phone !== phone || old.client !== cfg.id || !["pending", "confirmed"].includes(old.status)) {
       reply = pick(T.nobooking, L); // never let the model claim a move that did not happen
       await handoff(env, cfg, phone, msg.text, origin);
     } else {
-      // The original stays untouched. A replacement is requested and swaps in ONLY when it is confirmed.
-      const r = await requestBooking(env, cfg, phone, { ...out, service: out.service || old.service, name: out.name || old.name, reason: out.reason || old.reason }, L, contact, origin, old);
-      if (r.nested) reply = pick(T.isChange, L);
-      else if (r.open) reply = pick(T.changeOpen, L);
-      else if (!r.ok) reply = `${pick(T.taken, L)}\n${slotsForCustomer(r.slots || slots, cfg.timezone, L)}`;
-      else if (r.pending) reply = `${reply ? reply + "\n\n" : ""}${pick(T.changePending, L)}`;
-      else if (!r.swapped) reply = pick(T.stale, L); // lost a race: nothing was cancelled
+      // The original stays untouched. Only a confirmed proposal creates a replacement request (P0-02 rules apply then).
+      const r = await propose(env, cfg, phone, out, L, contact, old);
+      if (r.ask) reply = `${before ? "" : pick(cfg.ai_disclosure, L) + "\n\n"}${r.ask}`;
+      else { if (!before) await say(pick(cfg.ai_disclosure, L)); reply = ""; return; }
     }
   } else if (action === "cancel" && out.booking_id) {
     const b = await db.getBooking(DB, out.booking_id);
@@ -214,7 +224,7 @@ ${slotsForPrompt(slots, tz)}
 CUSTOMER: name ${contact.name ? `"${contact.name}"` : "unknown"}.
 ${mine.length ? `Existing bookings:\n${mine.map((b) => `- booking_id ${b.id}: ${tsToLocal(b.start, tz)} ${b.service} (${b.status})`).join("\n")}` : "No upcoming bookings. If they want to cancel or move one, say you cannot find a booking for this number and use action \"handoff\"."}
 
-BOOKING: find the service, ask the preferred day/time, offer up to 3 free slots, ask the full name if unknown. If the wanted day/time is not in FREE SLOTS, say it is not available and offer the nearest free slots. Only when the customer clearly chose ONE listed slot and you know the name, use action "book". ${cfg.confirm_mode === "owner" ? "Bookings are confirmed by the staff, so say the request is being sent for confirmation." : "Say the appointment is booked."}
+BOOKING: find the service, ask the preferred day/time, offer up to 3 free slots, ask the full name if unknown. If the wanted day/time is not in FREE SLOTS, say it is not available and offer the nearest free slots. Only when the customer clearly chose ONE listed slot and you know the name, use action "book" with the exact service id from SERVICES and the customer's real name. The SYSTEM then shows the customer a summary with Yes/No buttons; nothing is booked until the customer presses Yes. NEVER say or imply that the appointment is booked, confirmed or sent: just say you are preparing the summary for their confirmation.
 For two people, book one now and tell them to send the second name after.
 Cancel an existing booking: action "cancel" with its booking_id. Move one: action "reschedule" with its booking_id and the new slot.
 "reason" is max 3 neutral words (e.g. "check-up", "pain", "cleaning"), never illnesses or medicines.
@@ -235,36 +245,107 @@ export async function deliver(env, cfg, { to, kind, ref, text, buttons }) {
   return r;
 }
 
-// ---------- booking actions ----------
-// `replaces` = the customer's existing booking this one is meant to replace (reschedule).
-async function requestBooking(env, cfg, phone, out, lang, contact, origin, replaces = null) {
-  const service = cfg.services.find((s) => s.id === out.service) || cfg.services[0];
-  const start = localToTs(out.slot, cfg.timezone);
-  const slots = await availability(env, cfg, service.minutes, replaces);
-  if (!start || !slots.includes(start)) return { ok: false, slots };
-  const name = String(out.name || contact.name || "").slice(0, 60);
-  if (name) await db.upsertContact(env.DB, cfg.id, phone, { name });
-  const b = {
-    id: crypto.randomUUID(), // full UUID; older 8-char ids keep working. Ownership is ALSO enforced by the database.
-    client: cfg.id, phone, name, service: service.id,
-    reason: String(out.reason || "").split(/\s+/).slice(0, 5).join(" ").slice(0, 60), start, end: start + service.minutes * 60e3,
-    // a replacement is ALWAYS created pending: it becomes confirmed only through the atomic swap
-    status: replaces ? "pending" : cfg.confirm_mode === "owner" ? "pending" : "confirmed",
-  };
-  if (replaces) {
-    if (await db.activeReplacementForOld(env.DB, cfg.id, replaces.id)) return { ok: false, open: true };
-    // booking + request are inserted in ONE transaction: both or neither
-    const q = await db.requestReplacement(env.DB, b, replaces.id);
-    if (!q.ok && q.reason === "open") return { ok: false, open: true }; // lost a race with another request
-    if (!q.ok && q.reason === "nested") return { ok: false, nested: true }; // the booking is itself a waiting change request
-    if (!q.ok) return { ok: false, slots: await availability(env, cfg, service.minutes, replaces).catch(() => slots) };
-  } else if (!(await db.addBooking(env.DB, b))) {
-    // The database decides who gets the slot: one atomic insert that fails if anything else overlaps.
-    return { ok: false, slots: await availability(env, cfg, service.minutes).catch(() => slots) };
+// ---------- P0-01: safe booking proposals ----------
+// The CODE decides whether a booking may be proposed (exact service id, valid name, real free slot). The model only
+// suggests. Nothing is booked until the customer presses the Yes button on a proposal (genuine interactive reply).
+export const cleanName = (s) => String(s ?? "").normalize("NFC").replace(/\s+/g, " ").trim();
+// At least two Unicode letters, only letters / marks / space . ' - (no digits, links or symbols), max 60 chars.
+export const validName = (raw) => {
+  const n = cleanName(raw);
+  return n.length <= 60 && /^[\p{L}\p{M}][\p{L}\p{M} .'’-]*$/u.test(n) && (n.match(/\p{L}/gu) || []).length >= 2;
+};
+const slotList = (slots, cfg, L) => slotsForCustomer(slots, cfg.timezone, L);
+const BTN = { yes: { el: "✅ Ναι", en: "✅ Yes", ru: "✅ Да" }, no: { el: "❌ Όχι", en: "❌ No", ru: "❌ Нет" } };
+const summaryText = (cfg, p, old, L) => {
+  const svc = pick(cfg.services.find((s) => s.id === p.service)?.name, L);
+  const when = human(p.start, cfg.timezone, L);
+  if (old) {
+    const was = human(old.start, cfg.timezone, L);
+    return { el: `Να αλλάξω το ραντεβού σας;\nΤώρα: ${was}\nΝέα ώρα: ${when}\n${svc}\nΌνομα: ${p.name}\nΤο αρχικό ραντεβού παραμένει μέχρι να επιβεβαιωθεί η αλλαγή.`,
+      en: `Shall I change your appointment?\nNow: ${was}\nNew time: ${when}\n${svc}\nName: ${p.name}\nYour current appointment stays until the change is confirmed.`,
+      ru: `Перенести вашу запись?\nСейчас: ${was}\nНовое время: ${when}\n${svc}\nИмя: ${p.name}\nТекущая запись сохраняется, пока перенос не подтверждён.` }[L];
   }
+  return { el: `Να κλείσω αυτό το ραντεβού;\n${svc}\n${when}\nΌνομα: ${p.name}`, en: `Shall I book this appointment?\n${svc}\n${when}\nName: ${p.name}`, ru: `Записать вас?\n${svc}\n${when}\nИмя: ${p.name}` }[L];
+};
+
+// Validates, then opens ONE proposal (replacing any older open one of this customer) and sends the summary with
+// Yes/No buttons. Returns { ask } (a deterministic question, nothing created) or { proposed:true }.
+async function propose(env, cfg, phone, out, L, contact, old = null) {
+  const service = out.service ? cfg.services.find((s) => s.id === out.service) : old ? cfg.services.find((s) => s.id === old.service) : null;
+  if (!service) return { ask: `${pick(T.askService, L)}\n${cfg.services.map((s) => `• ${pick(s.name, L)}`).join("\n")}` };
+  const cand = cleanName(out.name) ? out.name : old?.name || contact.name;
+  if (!validName(cand)) return { ask: pick(T.askName, L) };
+  const name = cleanName(cand);
+  const start = out.slot ? localToTs(String(out.slot), cfg.timezone) : null;
+  const slots = await availability(env, cfg, service.minutes, old); // an error propagates: fail closed, nothing is created
+  if (!out.slot) return { ask: `${pick(T.askTime, L)}\n${slotList(slots, cfg, L)}` };
+  if (!start || start <= Date.now() || !slots.includes(start)) return { ask: `${pick(T.taken, L)}\n${slotList(slots, cfg, L)}` };
+  if (old) {
+    if (await db.activeReplacementForOld(env.DB, cfg.id, old.id)) return { ask: pick(T.changeOpen, L) };
+    if ((await db.replacementForNew(env.DB, cfg.id, old.id))?.status === "active") return { ask: pick(T.isChange, L) };
+  }
+  await db.upsertContact(env.DB, cfg.id, phone, { name });
+  const p = { client: cfg.id, phone, type: old ? "reschedule" : "book", service: service.id, name, start, end: start + service.minutes * 60e3, original_id: old?.id || null };
+  const id = await db.createProposal(env.DB, p);
+  const text = summaryText(cfg, p, old, L);
+  const r = await deliver(env, cfg, { to: phone, kind: "proposal", ref: id, text, buttons: [{ id: `cf:${id}`, title: pick(BTN.yes, L) }, { id: `cx:${id}`, title: pick(BTN.no, L) }] });
+  await db.logMessage(env.DB, cfg.id, phone, r.ok ? "bot" : "system", r.ok ? text : `NOT SENT: ${text}`, r.ok ? r.id : null);
+  if (!r.ok) { await db.closeProposal(env.DB, cfg.id, phone, id, "cancelled"); return { ask: pick(T.error, L) }; }
+  return { proposed: true };
+}
+
+// The ONLY confirmation path: a genuine interactive button reply (parsed from the signed webhook), same tenant, same
+// verified sender, unexpired, single use. No AI is involved.
+async function onProposalButton(env, cfg, msg, yes, id, L, say, origin) {
+  const phone = msg.from;
+  const p = await db.getProposal(env.DB, cfg.id, phone, id); // other tenant / other phone => not found
+  if (!p || p.status !== "open") return say(pick(T.proposalGone, L));
+  if (!yes) return say(pick((await db.closeProposal(env.DB, cfg.id, phone, id, "cancelled")) ? T.proposalDeclined : T.proposalGone, L));
+  if (p.expires_at <= Date.now()) { await db.closeProposal(env.DB, cfg.id, phone, id, "expired"); return say(pick(T.proposalExpired, L)); }
+  // revalidate everything the proposal relies on
+  const service = cfg.services.find((s) => s.id === p.service);
+  const old = p.original_id ? await db.getBookingOf(env.DB, cfg.id, p.original_id) : null;
+  const closeAndSay = async (text) => { await db.closeProposal(env.DB, cfg.id, phone, id, "cancelled"); return say(text); };
+  if (!service || !validName(p.name) || p.start <= Date.now() || p.end - p.start !== service.minutes * 60e3) return closeAndSay(pick(T.proposalGone, L));
+  if (p.type === "reschedule" && (!old || old.phone !== phone || !["pending", "confirmed"].includes(old.status))) return closeAndSay(pick(T.nobooking, L));
+  let slots;
+  try { slots = await availability(env, cfg, service.minutes, old); }
+  catch (e) { console.log("availability error", e.message); return say(pick(T.availFail, L)); } // fail closed; proposal stays open for a retry
+  if (!slots.includes(p.start)) return closeAndSay(`${pick(T.taken, L)}\n${slotList(slots, cfg, L)}`);
+  const b = { id: crypto.randomUUID(), client: cfg.id, phone, name: p.name, service: service.id, reason: "", start: p.start, end: p.end,
+    status: p.type === "reschedule" ? "pending" : cfg.confirm_mode === "owner" ? "pending" : "confirmed" };
+  let r;
+  try { r = p.type === "book" ? await db.consumeBookProposal(env.DB, p.id, b) : await db.requestReplacement(env.DB, b, old.id, Date.now(), p.id); }
+  catch (e) { console.log("proposal transaction failed", e.message); return say(pick(T.retry, L)); } // rolled back: proposal still open, nothing booked
+  if (!r.ok) {
+    const now = await db.getProposal(env.DB, cfg.id, phone, id);
+    if (!now || now.status !== "open") return say(pick(T.proposalGone, L)); // a concurrent/duplicate press already used it
+    if (r.reason === "open") return closeAndSay(pick(T.changeOpen, L));
+    if (r.reason === "nested") return closeAndSay(pick(T.isChange, L));
+    const still = old ? await db.getBookingOf(env.DB, cfg.id, old.id) : null;
+    if (old && !["pending", "confirmed"].includes(still?.status)) return closeAndSay(pick(T.nobooking, L));
+    const free = await availability(env, cfg, service.minutes, old).catch(() => []);
+    return closeAndSay(`${pick(T.taken, L)}\n${slotList(free, cfg, L)}`);
+  }
+  const done = await finishCreated(env, cfg, b, old, origin);
+  // the customer-facing result is built from the REAL database state, not from anything the model said
+  const nb = await db.getBookingOf(env.DB, cfg.id, b.id);
+  const line = `${pick(cfg.services.find((s) => s.id === b.service)?.name, L)}, ${human(b.start, cfg.timezone, L)}`;
+  if (old) { if (!done.swapped && nb?.status === "pending") return say(`${pick(T.changePending, L)}\n${line}`); if (nb?.status === "confirmed") return; return say(pick(T.stale, L)); }
+  if (nb?.status === "confirmed") return say(`${pick(T.confirmed, L)}\n${line}`);
+  if (nb?.status === "pending") return say(`${pick(T.pending, L)}\n${line}`);
+  return say(pick(T.stale, L));
+}
+
+// ---------- booking actions ----------
+// After a booking (or replacement request) really exists in the database: calendar sync and owner notification.
+// `replaces` = the customer's existing booking this one is meant to replace (reschedule).
+async function finishCreated(env, cfg, b, replaces, origin) {
+  const service = cfg.services.find((s) => s.id === b.service);
+  const { name, phone } = b;
   if (replaces && cfg.confirm_mode !== "owner") { // automatic mode: swap immediately
     const r = await confirmReplacement(env, cfg, b);
-    return { ok: true, pending: false, swapped: r.done, booking: b };
+    return { swapped: r.done, booking: b };
   }
   let calendar = true;
   if (b.status === "confirmed") calendar = await syncEvent(env, cfg, b);
@@ -277,7 +358,7 @@ async function requestBooking(env, cfg, phone, out, lang, contact, origin, repla
   } else {
     await notifyOwner(env, cfg, `✅ Νέο ραντεβού: ${name} (+${phone}), ${pick(service.name, "el")}, ${when}${warn}`, null, origin, b.id);
   }
-  return { ok: true, pending: b.status === "pending", booking: b, calendar };
+  return { swapped: false, booking: b, calendar };
 }
 
 const eventTitle = (cfg, b) => `${b.name || "+" + b.phone} – ${pick(cfg.services.find((s) => s.id === b.service)?.name, "el")}`;

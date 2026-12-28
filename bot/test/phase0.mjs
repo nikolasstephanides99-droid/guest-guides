@@ -58,6 +58,12 @@ function fresh(over = {}, cfgOver = {}) {
 const wh = (from, text, id, extra = {}) => parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "PID" }, messages: [{ from, id, type: "text", text: { body: text }, ...extra }] } }] }] })[0];
 const whType = (from, type, id) => parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "PID" }, messages: [{ from, id, type, [type]: {} }] } }] }] })[0];
 const btn = (from, id, button) => parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "PID" }, messages: [{ from, id, type: "interactive", interactive: { button_reply: { id: button, title: "ok" } } }] } }] }] })[0];
+// P0-01: a booking needs the customer's Yes button on the proposal (same as a real WhatsApp button reply)
+let yesSeq = 0;
+const yes = (env, cfg, sqlite, phone) => {
+  const id = sqlite.prepare("SELECT id FROM proposals WHERE client=? AND phone=? AND status='open'").get(cfg.id, phone)?.id;
+  return brain.onCustomer(env, cfg, btn(phone, "yes" + ++yesSeq, `cf:${id}`), "https://bot");
+};
 const J = (o) => JSON.stringify({ lang: "el", reply: "ok", action: "none", ...o });
 const slotAt = async (env, cfg, i = 0, min = 60) => tsToLocal((await brain.availability(env, cfg, min))[i], cfg.timezone);
 const active = (sqlite, client = "dental-sample") => sqlite.prepare(`SELECT * FROM bookings WHERE client=? AND status IN ('pending','confirmed')`).all(client);
@@ -78,6 +84,7 @@ test("concurrent customers racing for one slot: exactly one booking, the other i
   const slot = await slotAt(env, cfg);
   ai.next = J({ action: "book", slot, service: "cleaning", name: "Πελάτης" });
   await Promise.all(["35799111111", "35799222222", "35799333333"].map((p, i) => brain.onCustomer(env, cfg, wh(p, "θέλω " + slot, "race" + i), "https://bot")));
+  await Promise.all(["35799111111", "35799222222", "35799333333"].map((p) => yes(env, cfg, sqlite, p)));
   assert.equal(active(sqlite).length, 1, "more than one booking holds the same slot");
   const taken = ["35799111111", "35799222222", "35799333333"].filter((p) => textsTo(p).some((t) => /δεν είναι πλέον ελεύθερη/.test(t)));
   assert.equal(taken.length, 2, "the two losers must be told the time is gone");
@@ -100,6 +107,7 @@ test("confirming twice only changes state once (no double messages)", async () =
   const { env, cfg, ai, sqlite } = fresh();
   ai.next = J({ action: "book", slot: await slotAt(env, cfg), service: "cleaning", name: "Μαρία" });
   await brain.onCustomer(env, cfg, wh("35799111111", "κλείσε", "w1"), "https://bot");
+  await yes(env, cfg, sqlite, "35799111111");
   const id = active(sqlite)[0].id;
   const [a, b] = await Promise.all([brain.confirm(env, cfg, await db.getBooking(env.DB, id)), brain.confirm(env, cfg, await db.getBooking(env.DB, id))]);
   assert.equal([a, b].filter((x) => x.done).length, 1);
@@ -133,10 +141,11 @@ test("calendar event creation fails: booking is kept, customer is answered, owne
   f.mode.events = "fail";
   ai.next = J({ action: "book", slot: await slotAt(env, cfg), service: "cleaning", name: "Μαρία", reply: "Κλείστηκε." });
   await brain.onCustomer(env, cfg, wh("35799111111", "κλείσε", "w1"), "https://bot");
+  await yes(env, cfg, sqlite, "35799111111");
   const [b] = active(sqlite);
   assert.equal(b.status, "confirmed");
   assert.equal(b.gcal_id, null);
-  assert.ok(textsTo("35799111111").some((t) => /Κλείστηκε/.test(t)), "customer got a normal answer");
+  assert.ok(textsTo("35799111111").some((t) => /επιβεβαιώθηκε/.test(t)), "customer got a normal answer (built from the real booking state)");
   assert.ok(textsTo(OWNER).some((t) => /Δεν γράφτηκε στο Google Calendar/.test(t)), "owner is told the calendar write failed");
   assert.equal(net.calls.filter((c) => c.method === "POST" && c.url.includes("/events")).length, 2, "exactly one retry on a server error");
   f.mode.events = "ok";
@@ -152,6 +161,7 @@ test("a retry after a lost response never creates a second event (deterministic 
   const { env, cfg, ai, sqlite } = f;
   ai.next = J({ action: "book", slot: await slotAt(env, cfg), service: "cleaning", name: "Μαρία" });
   await brain.onCustomer(env, cfg, wh("35799111111", "κλείσε", "w1"), "https://bot");
+  await yes(env, cfg, sqlite, "35799111111");
   const [b] = active(sqlite);
   assert.equal(f.events.size, 1);
   sqlite.prepare("UPDATE bookings SET gcal_id=NULL WHERE id=?").run(b.id); // pretend we never saw the response
@@ -186,6 +196,7 @@ test("cancelling a booking whose calendar event is already gone still cancels", 
   const { env, cfg, ai, sqlite } = f;
   ai.next = J({ action: "book", slot: await slotAt(env, cfg), service: "cleaning", name: "Μαρία" });
   await brain.onCustomer(env, cfg, wh("35799111111", "κλείσε", "w1"), "https://bot");
+  await yes(env, cfg, sqlite, "35799111111");
   const [b] = active(sqlite);
   f.events.clear();
   const r = await brain.cancel(env, cfg, await db.getBooking(env.DB, b.id), "business");
@@ -198,6 +209,7 @@ test("owner confirms after the 24h window: the customer is NOT reported as infor
   const { env, cfg, ai, sqlite } = fresh();
   ai.next = J({ action: "book", slot: await slotAt(env, cfg), service: "cleaning", name: "Μαρία" });
   await brain.onCustomer(env, cfg, wh("35799111111", "κλείσε", "w1"), "https://bot");
+  await yes(env, cfg, sqlite, "35799111111");
   const id = active(sqlite)[0].id;
   net.wa = (m) => (m.to === "35799111111" ? waFail(131047) : null); // window closed for the customer
   await brain.onOwner(env, cfg, btn(OWNER, "o1", `ok:${id}`), "https://bot");
@@ -221,6 +233,7 @@ test("owner alert refused by WhatsApp: failure is recorded and visible on the bu
   net.wa = toOwnerFails(131047);
   ai.next = J({ action: "book", slot: await slotAt(env, cfg), service: "cleaning", name: "Μαρία" });
   await brain.onCustomer(env, cfg, wh("35799111111", "κλείσε", "w1"), "https://bot");
+  await yes(env, cfg, sqlite, "35799111111");
   const [b] = active(sqlite);
   assert.equal(b.status, "pending");
   assert.ok(textsTo("35799111111").some((t) => /επιβεβαιώσουμε/.test(t)), "customer is told it is pending");
@@ -472,6 +485,7 @@ test("invalid, foreign and stale booking ids never change anything and never pro
   const { env, cfg, ai, sqlite } = fresh();
   ai.next = J({ action: "book", slot: await slotAt(env, cfg), service: "cleaning", name: "Μαρία" });
   await brain.onCustomer(env, cfg, wh("35799111111", "κλείσε", "w1"), "https://bot");
+  await yes(env, cfg, sqlite, "35799111111");
   const id = active(sqlite)[0].id;
   for (const [i, bid] of ["nope", "", "' OR 1=1 --", id.toUpperCase() + "x", "../../etc"].entries()) {
     ai.next = J({ action: "cancel", booking_id: bid, reply: "Ακυρώθηκε." });
@@ -505,6 +519,7 @@ test("prompt injection: whatever the model is talked into, the code only does wh
   const slot2 = await slotAt(env, cfg, 4);
   ai.next = J({ action: "book", slot: slot2, service: "cleaning", name: "Μαρία" });
   await brain.onCustomer(env, cfg, wh("35799111111", "κλείσε", "ok1"), "https://bot");
+  await yes(env, cfg, sqlite, "35799111111");
   const id = active(sqlite).find((x) => x.name === "Μαρία").id;
   ai.next = J({ reply: "ok" });
   await brain.onCustomer(env, cfg, btn("35799666666", "fake", `ok:${id}`), "https://bot");
@@ -550,12 +565,14 @@ test("tenant isolation: bookings, slots, contacts, corrections, sessions and own
   const slot = await slotAt(env, A);
   ai.next = J({ action: "book", slot, service: "cleaning", name: "Μαρία" });
   await brain.onCustomer(env, A, wh("35799111111", "κλείσε", "a1"), "https://bot");
+  await yes(env, A, sqlite, "35799111111");
   const bkA = active(sqlite, "clinic-a")[0];
   assert.ok(bkA);
   // the same slot is still free for B, and B can book it without conflict
   assert.ok((await brain.availability(env, B, 60)).length > 0);
   assert.equal(tsToLocal((await brain.availability(env, B, 60))[0], B.timezone), slot);
   await brain.onCustomer(env, B, wh("35799222222", "κλείσε", "b1"), "https://bot");
+  await yes(env, B, sqlite, "35799222222");
   assert.equal(active(sqlite, "clinic-b").length, 1);
   // B's customer / B's owner cannot touch A's booking, even with the right id
   ai.next = J({ action: "cancel", booking_id: bkA.id });
