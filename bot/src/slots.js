@@ -27,6 +27,19 @@ export function localToTs(str, tz) {
   return ts;
 }
 
+// STRICT "YYYY-MM-DDTHH:MM" -> UTC ms, or null. The whole string must match (no trailing text), the calendar date must
+// exist (no Feb 30), hour 0-23, minute 0-59, and the result must round-trip to the same local wall-clock time in the
+// business time zone (a local time skipped by a DST change does not exist and is refused).
+export function strictLocalToTs(str, tz) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(typeof str === "string" ? str : "");
+  if (!m) return null;
+  const [y, mo, d, h, mi] = m.slice(1).map(Number);
+  const probe = new Date(Date.UTC(y, mo - 1, d, h, mi));
+  if (mo < 1 || mo > 12 || h > 23 || mi > 59 || probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return null;
+  const ts = localToTs(str, tz);
+  return ts !== null && tsToLocal(ts, tz) === str ? ts : null;
+}
+
 export function tsToLocal(ts, tz) {
   const p = parts(ts, tz);
   return `${p.y}-${pad(p.m)}-${pad(p.d)}T${pad(p.h)}:${pad(p.min)}`;

@@ -312,6 +312,31 @@ test("P0-01 + P0-02 on real D1: a reschedule proposal is consumed together with 
   assert.equal((await db.requestReplacement(DB, { ...nb, id: `pn${i}-b` }, o, Date.now(), pid)).ok, false, "single use");
 });
 
+test("AUTO reschedule on real D1: request + consume + swap are ONE transaction (fault at any statement => nothing changes; success => swapped; concurrent => one swap)", async () => {
+  const setup = async () => {
+    const i = ++k, ph = `3579922${String(i).padStart(4, "0")}`, o = `ao${i}`, s0 = base + (10000 + i * 16) * H, s1 = s0 + 6 * H;
+    await db.addBooking(DB, bookingFor(o, s0, ph, "confirmed"));
+    const pid = await newProposal("reschedule", s1, ph, o);
+    return { i, ph, o, pid, nb: bookingFor(`an${i}`, s1, ph) };
+  };
+  // fault injected after each statement position of the combined batch
+  for (let pos = 0; pos < 6; pos++) {
+    const s = await setup(); const before = await snapshot();
+    const bad = { prepare: (q) => DB.prepare(q), batch: (l) => DB.batch([...l.slice(0, pos + 1), DB.prepare("INSERT INTO nonexistent_table VALUES (1)"), ...l.slice(pos + 1)]) };
+    await assert.rejects(db.requestReplacement(bad, s.nb, s.o, Date.now(), s.pid, { auto: true }), /nonexistent_table|D1_ERROR/);
+    assert.equal(await snapshot(), before, `fault after statement ${pos}: nothing changed`);
+    assert.equal(await pst(s.pid), "open"); assert.equal(await st(s.o), "confirmed"); assert.equal(await st(s.nb.id), undefined);
+    assert.deepEqual(await db.requestReplacement(DB, s.nb, s.o, Date.now(), s.pid, { auto: true }), { ok: true, swapped: true }, "retry works");
+    assert.deepEqual([await st(s.o), await st(s.nb.id), await rs(s.nb.id), await pst(s.pid)], ["cancelled", "confirmed", "done", "consumed"]);
+  }
+  // concurrent presses: one swap
+  const s = await setup();
+  const rsx = await Promise.all([1, 2, 3].map((n) => db.requestReplacement(DB, { ...s.nb, id: `${s.nb.id}-${n}` }, s.o, Date.now(), s.pid, { auto: true })));
+  assert.equal(rsx.filter((r) => r.ok).length, 1);
+  assert.equal((await DB.prepare("SELECT COUNT(*) n FROM bookings WHERE id LIKE ? AND status='confirmed'").bind(`${s.nb.id}-%`).first()).n, 1);
+  assert.equal(await st(s.o), "cancelled");
+});
+
 test("RACE: approve / reject / customer-cancel / owner-cancel / expire running together never leave a partial state (60 rounds)", async () => {
   const ops = {
     approve: (s) => brain.confirm(env, cfg, { id: s.newId, client: cfg.id, phone: "35799111111", service: "cleaning", start: 0 }),

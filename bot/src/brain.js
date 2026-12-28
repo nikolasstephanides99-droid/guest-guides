@@ -4,7 +4,7 @@ import * as wa from "./wa.js";
 import * as gcal from "./gcal.js";
 import * as auth from "./auth.js";
 import { complete } from "./ai.js";
-import { freeSlots, slotsForPrompt, slotsForCustomer, localToTs, tsToLocal, human } from "./slots.js";
+import { freeSlots, slotsForPrompt, slotsForCustomer, strictLocalToTs, tsToLocal, human } from "./slots.js";
 
 const T = {
   pending: { el: "Το αίτημά σας στάλθηκε. Θα σας επιβεβαιώσουμε σύντομα εδώ.", en: "Your request was sent. We will confirm here shortly.", ru: "Ваш запрос отправлен. Мы скоро подтвердим его здесь." },
@@ -29,6 +29,11 @@ const T = {
   proposalDeclined: { el: "Εντάξει, δεν έγινε καμία αλλαγή. Πείτε μου ποια ώρα προτιμάτε.", en: "OK, nothing was booked or changed. Tell me which time you prefer.", ru: "Хорошо, ничего не записано и не изменено. Скажите, какое время вам удобно." },
   retry: { el: "Δεν ολοκληρώθηκε λόγω προσωρινού προβλήματος. Δεν έγινε καμία αλλαγή. Πατήστε ξανά το κουμπί.", en: "This could not be completed because of a temporary problem. Nothing was changed. Please press the button again.", ru: "Не удалось завершить из-за временной проблемы. Ничего не изменено. Нажмите кнопку ещё раз." },
   availFail: { el: "Δεν μπόρεσα να ελέγξω τη διαθεσιμότητα αυτή τη στιγμή. Δεν έγινε κράτηση. Πατήστε ξανά το κουμπί σε λίγο.", en: "I could not check availability right now. Nothing was booked. Please press the button again in a moment.", ru: "Сейчас не удалось проверить доступность. Запись не создана. Нажмите кнопку ещё раз чуть позже." },
+  stConfirmed: { el: "επιβεβαιωμένο", en: "confirmed", ru: "подтверждена" },
+  stPending: { el: "σε αναμονή επιβεβαίωσης", en: "waiting for confirmation", ru: "ожидает подтверждения" },
+  stList: { el: "Τα ραντεβού σας αυτή τη στιγμή:", en: "Your appointments right now:", ru: "Ваши записи сейчас:" },
+  stProposal: { el: "Έχετε μια πρόταση που περιμένει το Ναι/Όχι σας (στο μήνυμα με τα κουμπιά). Δεν έχει κλειστεί ραντεβού μέχρι να πατήσετε Ναι.", en: "You have a proposal waiting for your Yes/No (in the message with the buttons). Nothing is booked until you press Yes.", ru: "У вас есть предложение, ожидающее вашего Да/Нет (в сообщении с кнопками). Запись не создана, пока вы не нажмёте Да." },
+  stNone: { el: "Δεν υπάρχει ραντεβού ή αίτημα καταχωρημένο στο όνομά σας. Πείτε μου υπηρεσία, όνομα και ημέρα/ώρα για να ετοιμάσω πρόταση.", en: "There is no appointment or request registered for you. Tell me the service, your name and the day/time and I will prepare a proposal.", ru: "На вас не зарегистрировано ни записи, ни запроса. Назовите услугу, имя и день/время, и я подготовлю предложение." },
   stale: { el: "Η κατάσταση του ραντεβού μόλις άλλαξε. Παρακαλώ ελέγξτε τα ραντεβού σας και ξαναδοκιμάστε.", en: "The appointment status has just changed. Please check your appointments and try again.", ru: "Статус записи только что изменился. Проверьте свои записи и попробуйте снова." },
   nobooking: { el: "Δεν βρήκα το ραντεβού που αναφέρετε. Θα σας απαντήσει κάποιος από την επιχείρηση.", en: "I could not find that appointment. Someone from the business will reply to you.", ru: "Я не нашёл эту запись. Сотрудник вам ответит." },
   slow: { el: "Λάβαμε πολλά μηνύματα σε λίγη ώρα. Παρακαλώ δοκιμάστε ξανά σε λίγα λεπτά.", en: "We received many messages in a short time. Please try again in a few minutes.", ru: "Мы получили слишком много сообщений. Пожалуйста, попробуйте снова через несколько минут." },
@@ -81,7 +86,8 @@ export async function onCustomer(env, cfg, msg, origin) {
 
   // P0-01: the ONLY way a proposal is confirmed or declined is a genuine interactive button reply. Plain text that
   // looks like a button id, the model, and the owner's buttons (ok:/no:) never reach this path.
-  const pm = /^(cf|cx):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(msg.button || "");
+  const pm = msg.buttonKind === "button_reply" // a list row, a template button or plain text can never confirm
+    ? /^(cf|cx):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(msg.button || "") : null;
   if (pm) { await onProposalButton(env, cfg, msg, pm[1] === "cf", pm[2], lang, say, origin); return; }
 
   // The disclosure promises that typing "human" works: never leave that to the model.
@@ -110,6 +116,9 @@ export async function onCustomer(env, cfg, msg, origin) {
   if (L !== contact.lang) await db.upsertContact(DB, cfg.id, phone, { lang: L });
   let reply = String(out.reply || "").trim();
   const modelSaidNothing = !reply;
+  // The model may not announce an outcome: if it does, the customer gets the real status from the database instead.
+  const guarded = Boolean(reply) && claimsOutcome(reply);
+  if (guarded) reply = await verifiedStatus(env, cfg, phone, L);
   if (!before) reply = `${pick(cfg.ai_disclosure, L)}\n\n${reply}`.trim(); // first contact: always disclose AI
   const action = ["book", "reschedule", "cancel", "handoff"].includes(out.action) ? out.action : "none"; // unknown actions from the model are ignored
 
@@ -134,12 +143,13 @@ export async function onCustomer(env, cfg, msg, origin) {
     if (b && b.phone === phone && b.client === cfg.id) {
       const res = await cancel(env, cfg, b, "customer");
       if (!res.done) reply = pick(T.stale, L); // already changed by someone else: do not claim a cancellation
+      else reply = `${pick(T.cancelled, L)}\n${pick(cfg.services.find((s) => s.id === b.service)?.name, L)}, ${human(b.start, cfg.timezone, L)}`; // from the real state, not the model's words
     } else {
       reply = pick(T.nobooking, L); // invalid / foreign booking id: do not confirm a cancellation that did not happen
       await handoff(env, cfg, phone, msg.text, origin);
     }
   } else if (action === "handoff") {
-    if (!reply) reply = pick(cfg.handoff_text, L);
+    if (!reply || guarded) reply = pick(cfg.handoff_text, L);
     await handoff(env, cfg, phone, msg.text, origin);
   }
   } catch (e) {
@@ -176,6 +186,7 @@ function toChat(rows) {
 export async function availability(env, cfg, minutes, exclude = null) {
   const from = Date.now(), to = from + ((cfg.booking_days || 14) + 1) * 864e5;
   const busy = (await db.activeBookings(env.DB, cfg.id, from, to)).filter((b) => b.id !== exclude?.id).map((b) => ({ start: b.start, end: b.end }));
+  if (gcal.configured(cfg) && !gcal.enabled(env, cfg)) throw new Error("Google Calendar is configured for this business but its credentials are missing: availability cannot be verified");
   if (gcal.enabled(env, cfg)) {
     // Only the event whose ID is stored on the original booking is ignored. Without a stored event id nothing is
     // ignored (the slot stays blocked: safe). If the calendar cannot be read the error propagates (fail safely).
@@ -245,6 +256,33 @@ export async function deliver(env, cfg, { to, kind, ref, text, buttons }) {
   return r;
 }
 
+// ---------- statements about booking outcomes: only the server may make them ----------
+// Free text written by the model is never trusted to say that something was booked / confirmed / cancelled / moved.
+// Layers: (1) every real outcome is sent from fixed templates built from database state (proposal summary, confirmed /
+// pending / moved / cancelled / rejected messages); (2) a model reply that still CLAIMS an outcome is replaced by the
+// real status read from the database. (2) is a best-effort filter on free text (EL/EN/RU/greeklish): a claim worded in
+// a way the patterns do not know can still pass; that remaining risk is only for informational replies (action none).
+const norm = (s) => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/ς/g, "σ");
+const CLAIMS = [
+  /κλειστηκε|κλεισαμε|εκλεισα|εκλεισε|κλεισαμε|καταχωρ(η|ι)θηκε|καταχωρ(η|ι)σα|επιβεβαιωθηκε|επιβεβαιωσα|επιβεβαιωνεται|προγραμματιστηκε|προγραμματισαμε|ακυρωθηκε|ακυρωσα|μετακινηθηκε|μετακινησα|εγινε η (κρατηση|αλλαγη|ακυρωση)|ραντεβου σασ (ειναι|εχει|εγινε).{0,25}(κλεισμεν|επιβεβαιωμεν|καταχωρημεν|εκλεισε|κλεισ)/,
+  /kleistik|kleisame|epiv?evaiot|epibebaiot|kataxor(i|y)st|akyrot|akurot|metakinit?h/,
+  /\b(i|we)('ve| have| just|)\s*(just\s+)?(booked|scheduled|reserved|confirmed|registered|cancel+ed|rescheduled|moved|arranged)\b|\b(appointment|booking|reservation|visit|slot|time)\b[^.!?\n]{0,40}\b(is|was|has been|have been|got|now)\s+(booked|confirmed|scheduled|reserved|registered|cancel+ed|rescheduled|moved|changed|arranged|set)\b|\byou('re| are)\s+(all set|booked|confirmed|scheduled|registered)\b|\bsee you (on|at|tomorrow|then)\b|\ball set\b|\bsuccessfully (booked|scheduled|cancel+ed|rescheduled)\b|^\W*(booked|confirmed)\W*$|\b(appointment|booking|reservation|visit)\s*[:\-–]?\s*(cancel+ed|confirmed|booked|rescheduled|moved)\b/,
+  /(запись|приема?|бронь)[^.!?\n]{0,40}(подтвержден|записан|забронирован|отменен|перенесен|зарегистрирован|создан|оформлен)|(^|[^а-я])я (вас )?(записал|записала|отменил|отменила|перенес|перенесла|подтвердил|подтвердила|забронировал|забронировала)|(^|[^а-я])мы (вас )?записали|вы записаны|жд(е|ё)м вас (в|на|завтра|сегодня)/,
+];
+export const claimsOutcome = (text) => { const n = norm(text); return CLAIMS.some((re) => re.test(n)); };
+
+// What is REALLY true for this customer, from the database only.
+async function verifiedStatus(env, cfg, phone, L) {
+  const p = await db.openProposalFor(env.DB, cfg.id, phone);
+  const list = await db.phoneBookings(env.DB, cfg.id, phone);
+  const line = (b) => `• ${pick(cfg.services.find((s) => s.id === b.service)?.name, L)}, ${human(b.start, cfg.timezone, L)} (${pick(b.status === "confirmed" ? T.stConfirmed : T.stPending, L)})`;
+  const parts = [];
+  if (p) parts.push(pick(T.stProposal, L));
+  if (list.length) parts.push(`${pick(T.stList, L)}\n${list.map(line).join("\n")}`);
+  if (!parts.length) parts.push(pick(T.stNone, L));
+  return parts.join("\n\n");
+}
+
 // ---------- P0-01: safe booking proposals ----------
 // The CODE decides whether a booking may be proposed (exact service id, valid name, real free slot). The model only
 // suggests. Nothing is booked until the customer presses the Yes button on a proposal (genuine interactive reply).
@@ -276,7 +314,7 @@ async function propose(env, cfg, phone, out, L, contact, old = null) {
   const cand = cleanName(out.name) ? out.name : old?.name || contact.name;
   if (!validName(cand)) return { ask: pick(T.askName, L) };
   const name = cleanName(cand);
-  const start = out.slot ? localToTs(String(out.slot), cfg.timezone) : null;
+  const start = out.slot ? strictLocalToTs(out.slot, cfg.timezone) : null; // strict: whole string, real date, DST-safe
   const slots = await availability(env, cfg, service.minutes, old); // an error propagates: fail closed, nothing is created
   if (!out.slot) return { ask: `${pick(T.askTime, L)}\n${slotList(slots, cfg, L)}` };
   if (!start || start <= Date.now() || !slots.includes(start)) return { ask: `${pick(T.taken, L)}\n${slotList(slots, cfg, L)}` };
@@ -315,7 +353,8 @@ async function onProposalButton(env, cfg, msg, yes, id, L, say, origin) {
   const b = { id: crypto.randomUUID(), client: cfg.id, phone, name: p.name, service: service.id, reason: "", start: p.start, end: p.end,
     status: p.type === "reschedule" ? "pending" : cfg.confirm_mode === "owner" ? "pending" : "confirmed" };
   let r;
-  try { r = p.type === "book" ? await db.consumeBookProposal(env.DB, p.id, b) : await db.requestReplacement(env.DB, b, old.id, Date.now(), p.id); }
+  const auto = p.type === "reschedule" && cfg.confirm_mode !== "owner";
+  try { r = p.type === "book" ? await db.consumeBookProposal(env.DB, p.id, b) : await db.requestReplacement(env.DB, b, old.id, Date.now(), p.id, { auto }); }
   catch (e) { console.log("proposal transaction failed", e.message); return say(pick(T.retry, L)); } // rolled back: proposal still open, nothing booked
   if (!r.ok) {
     const now = await db.getProposal(env.DB, cfg.id, phone, id);
@@ -327,7 +366,8 @@ async function onProposalButton(env, cfg, msg, yes, id, L, say, origin) {
     const free = await availability(env, cfg, service.minutes, old).catch(() => []);
     return closeAndSay(`${pick(T.taken, L)}\n${slotList(free, cfg, L)}`);
   }
-  const done = await finishCreated(env, cfg, b, old, origin);
+  // auto reschedule: the swap is already committed in the same transaction; only the side effects (calendar, message) remain
+  const done = auto && r.swapped ? { swapped: !!(await postSwap(env, cfg, b, old.id)) } : await finishCreated(env, cfg, b, old, origin);
   // the customer-facing result is built from the REAL database state, not from anything the model said
   const nb = await db.getBookingOf(env.DB, cfg.id, b.id);
   const line = `${pick(cfg.services.find((s) => s.id === b.service)?.name, L)}, ${human(b.start, cfg.timezone, L)}`;
@@ -431,7 +471,13 @@ async function confirmReplacement(env, cfg, b) {
     else if (f.reason === "original_gone") await closeReplacement(env, cfg, rep, "void", false);
     return { done: false };
   }
-  const old = await db.getBookingOf(env.DB, cfg.id, rep.old_id);
+  return postSwap(env, cfg, b, rep.old_id);
+}
+
+// Side effects AFTER the database swap is committed (calendar, customer message, owner warning). The customer is told
+// "moved" only because the swap really happened.
+async function postSwap(env, cfg, b, oldId) {
+  const old = await db.getBookingOf(env.DB, cfg.id, oldId);
   const nu = await db.getBookingOf(env.DB, cfg.id, b.id);
   const calendar = await syncEvent(env, cfg, nu);
   const cleaned = await dropEvent(env, cfg, old);

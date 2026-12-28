@@ -104,7 +104,7 @@ export const REPLACEMENT_TTL_MS = 24 * 3600e3;
 //  - a booking that is itself a WAITING replacement can never be rescheduled again (no chains A->B->C): the
 //    insert refuses it inside the same transaction.
 // Returns { ok } or { ok:false, reason: 'taken' | 'open' | 'nested' }.
-export async function requestReplacement(db, b, oldId, ts = now(), proposalId = null) {
+export async function requestReplacement(db, b, oldId, ts = now(), proposalId = null, { auto = false } = {}) {
   let res;
   const gate = proposalId ? proposalGate(proposalId, b, "reschedule", ts, oldId) : null;
   try {
@@ -121,14 +121,23 @@ export async function requestReplacement(db, b, oldId, ts = now(), proposalId = 
         .bind(b.id, oldId, b.client, b.phone, ts, ts + REPLACEMENT_TTL_MS, b.id, b.client, b.phone, b.start, b.end, ts),
       // with a proposal: it is consumed in the same transaction, and only if the request row was just written
       ...(proposalId ? [consumeStmt(db, b.client, b.phone, proposalId, ts)] : []),
+      // AUTO mode: the swap (original cancelled, replacement confirmed) is part of the SAME transaction, so a failure
+      // anywhere rolls back the request, the replacement booking and the proposal together (the button can be pressed again).
+      ...(auto ? finalizeStatements(db, b.client, b.id, ts) : []),
     ]);
   } catch (e) {
     if (/UNIQUE|constraint/i.test(String(e.message))) return { ok: false, reason: "open" };
     throw e;
   }
   const ch = res.map((r) => r.meta.changes);
-  if (ch[0] === 1 && ch[1] === 1 && (!proposalId || ch[2] === 1)) return { ok: true };
-  if (ch[0] === 1 || ch[1] === 1 || ch[2] === 1) throw new Error("replacement request inconsistent: " + ch.join(","));
+  const base = proposalId ? 3 : 2;
+  if (ch[0] === 1 && ch[1] === 1 && (!proposalId || ch[2] === 1)) {
+    if (!auto) return { ok: true };
+    if (ch.slice(base, base + 3).every((x) => x === 1)) return { ok: true, swapped: true };
+    if (ch[base] === 1) throw new Error("replacement swap inconsistent: " + ch.join(","));
+    return { ok: true, swapped: false }; // request is active and waiting (recoverable: approval, retry of the swap, or expiry)
+  }
+  if (ch.slice(0, base).some((x) => x === 1)) throw new Error("replacement request inconsistent: " + ch.join(","));
   if (await db.prepare(`SELECT 1 x FROM replacements WHERE new_id=? AND status='active'`).bind(oldId).first()) return { ok: false, reason: "nested" };
   return { ok: false, reason: "taken" };
 }
@@ -195,18 +204,21 @@ export async function staleReplacements(db, ts = now()) {
 // A statement whose condition no longer holds changes nothing, so no partial swap is possible; if any statement
 // raises an error the whole batch is rolled back.
 // Returns { ok:true } or { ok:false, reason: 'expired' | 'original_gone' | 'stale' }.
-export async function finalizeReplacement(db, client, newId, ts = now()) {
+const finalizeStatements = (db, client, newId, ts) => {
   // every condition is scoped to ONE business and ONE customer: request, replacement and original must all agree
   const r = `replacements`;
   const newOk = `EXISTS (SELECT 1 FROM bookings n WHERE n.id=${r}.new_id AND n.client=${r}.client AND n.phone=${r}.phone AND n.status='pending')`;
   const oldOk = `EXISTS (SELECT 1 FROM bookings o WHERE o.id=${r}.old_id AND o.client=${r}.client AND o.phone=${r}.phone AND o.status IN ('pending','confirmed'))`;
   const doneOf = `EXISTS (SELECT 1 FROM replacements x WHERE x.new_id=? AND x.client=? AND x.status='done')`;
   const newPending = `EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND status='pending')`;
-  const res = await db.batch([
+  return [
     db.prepare(`UPDATE replacements SET status='done' WHERE new_id=? AND client=? AND status='active' AND expires_at>? AND ${newOk} AND ${oldOk}`).bind(newId, client, ts),
     db.prepare(`UPDATE bookings SET status='cancelled' WHERE client=? AND id=(SELECT old_id FROM replacements WHERE new_id=? AND client=?) AND status IN ('pending','confirmed') AND ${doneOf} AND ${newPending}`).bind(client, newId, client, newId, client, newId, client),
     db.prepare(`UPDATE bookings SET status='confirmed' WHERE id=? AND client=? AND status='pending' AND ${doneOf}`).bind(newId, client, newId, client),
-  ]);
+  ];
+};
+export async function finalizeReplacement(db, client, newId, ts = now()) {
+  const res = await db.batch(finalizeStatements(db, client, newId, ts));
   const ch = res.map((x) => x.meta.changes);
   if (ch[0] === 1 && ch[1] === 1 && ch[2] === 1) return { ok: true };
   // Not reachable if the conditions above hold (they are checked inside one transaction); never leave a half state.
@@ -380,6 +392,9 @@ export async function createProposal(db, p, ts = now()) {
 // Scoped to tenant AND verified sender: another tenant's or another customer's proposal is simply not found.
 export async function getProposal(db, client, phone, id) {
   return db.prepare(`SELECT * FROM proposals WHERE client=? AND phone=? AND id=?`).bind(client, phone, id).first();
+}
+export async function openProposalFor(db, client, phone, ts = now()) {
+  return db.prepare(`SELECT * FROM proposals WHERE client=? AND phone=? AND status='open' AND expires_at>?`).bind(client, phone, ts).first();
 }
 // open -> cancelled | expired. True only for the call that closed it.
 export async function closeProposal(db, client, phone, id, to) {

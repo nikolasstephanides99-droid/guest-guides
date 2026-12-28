@@ -27,6 +27,17 @@ async function token(env) {
 }
 
 export const enabled = (env, cfg) => Boolean(cfg.gcal_id && env.GOOGLE_SA_JSON);
+// A calendar is CONFIGURED when the business has a calendar id. Configured but unusable (credentials missing) is an
+// error for availability: bookings must not be confirmed without being able to check the calendar. No calendar id at
+// all = DB-only operation, unchanged.
+export const configured = (cfg) => Boolean(cfg.gcal_id);
+
+// "2026-12-29T09:00:00Z" style interval: both ends must parse and end must be after start.
+const interval = (start, end, what) => {
+  const s = typeof start === "string" ? Date.parse(start) : NaN, e = typeof end === "string" ? Date.parse(end) : NaN;
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) throw new Error(`Calendar returned an invalid ${what} interval`);
+  return { start: s, end: e };
+};
 
 async function call(env, path, method = "GET", body) {
   const r = await fetch(`https://www.googleapis.com/calendar/v3${path}`, {
@@ -54,7 +65,13 @@ export async function busy(env, cfg, from, to) {
   const j = await retryOnce(() => call(env, "/freeBusy", "POST", {
     timeMin: new Date(from).toISOString(), timeMax: new Date(to).toISOString(), items: [{ id: cfg.gcal_id }],
   }));
-  return (j.calendars?.[cfg.gcal_id]?.busy || []).map((b) => ({ start: Date.parse(b.start), end: Date.parse(b.end) }));
+  // HTTP 200 does not mean the calendar was read: Google reports per-calendar problems in calendars[id].errors.
+  // Anything but a complete, well-formed answer for THIS calendar throws (the caller fails closed).
+  const c = j?.calendars?.[cfg.gcal_id];
+  if (!c || typeof c !== "object") throw new Error("Calendar answer has no entry for the configured calendar");
+  if (c.errors !== undefined) throw new Error("Calendar reported errors for the configured calendar: " + JSON.stringify(c.errors).slice(0, 200));
+  if (!Array.isArray(c.busy)) throw new Error("Calendar answer has no busy list");
+  return c.busy.map((b) => interval(b?.start, b?.end, "busy"));
 }
 
 // Busy intervals like busy(), but ignoring the single event whose ID is `skipEventId` (the original booking's own
@@ -64,11 +81,11 @@ export async function busyExcludingEvent(env, cfg, from, to, skipEventId) {
   const q = new URLSearchParams({ timeMin: new Date(from).toISOString(), timeMax: new Date(to).toISOString(), singleEvents: "true", showDeleted: "false", maxResults: "250" });
   const j = await retryOnce(() => call(env, `/calendars/${encodeURIComponent(cfg.gcal_id)}/events?${q}`, "GET"));
   if (j.nextPageToken) throw new Error("Calendar has too many events to exclude one safely");
-  const at = (x) => Date.parse(x?.dateTime || x?.date);
-  return (j.items || [])
-    .filter((e) => e.id !== skipEventId && e.status !== "cancelled" && e.transparency !== "transparent")
-    .map((e) => ({ start: at(e.start), end: at(e.end) }))
-    .filter((x) => Number.isFinite(x.start) && Number.isFinite(x.end));
+  if (!j || !Array.isArray(j.items)) throw new Error("Calendar events answer is malformed");
+  const at = (x) => (typeof x?.dateTime === "string" ? x.dateTime : typeof x?.date === "string" ? x.date : undefined);
+  return j.items
+    .filter((e) => e && typeof e === "object" && e.id !== skipEventId && e.status !== "cancelled" && e.transparency !== "transparent")
+    .map((e) => interval(at(e.start), at(e.end), "event")); // a malformed event throws instead of being ignored
 }
 
 // Idempotent: the event id is derived from the booking id, so a retry (or the hourly sync) that hits

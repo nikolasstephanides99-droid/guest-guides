@@ -68,16 +68,19 @@ export function parseWebhook(body) {
       const phoneId = v.metadata?.phone_number_id;
       const names = Object.fromEntries((v.contacts || []).map((x) => [x.wa_id, x.profile?.name]));
       for (const m of v.messages || []) {
-        let text = "", button = null, unsupported = null, ignore = false;
+        let text = "", button = null, buttonKind = null, unsupported = null, ignore = false;
         if (m.type === "text") text = m.text?.body ?? "";
         else if (m.type === "interactive") {
-          const r = m.interactive?.button_reply || m.interactive?.list_reply;
-          button = r?.id; text = r?.title || "";
-        } else if (m.type === "button") { button = m.button?.payload; text = m.button?.text || ""; }
+          // buttonKind says WHAT was pressed: only a genuine reply button ("button_reply") may confirm a booking proposal.
+          const i = m.interactive || {};
+          const genuine = i.button_reply && !i.list_reply && (i.type === undefined || i.type === "button_reply");
+          const r = genuine ? i.button_reply : i.list_reply || i.button_reply;
+          button = r?.id; text = r?.title || ""; buttonKind = genuine ? "button_reply" : r ? "list_reply" : null;
+        } else if (m.type === "button") { button = m.button?.payload; text = m.button?.text || ""; buttonKind = "template_button"; }
         else if (m.type === "reaction") ignore = true; // an emoji reaction needs no reply
         else unsupported = String(m.type || "unknown"); // audio, voice, image, video, document, sticker, location, contacts, unsupported...
         if (!ignore && !unsupported && !String(text).trim() && !button) unsupported = "empty";
-        out.push({ phoneId, from: m.from, waId: m.id, text, button, unsupported, ignore, profileName: names[m.from] });
+        out.push({ phoneId, from: m.from, waId: m.id, text, button, buttonKind, unsupported, ignore, profileName: names[m.from] });
       }
     }
   }

@@ -401,6 +401,181 @@ test("DB level: the booking created from a proposal must match it field by field
   assert.equal(bookings(sqlite).length, 1);
 });
 
+// ======================= Codex review round: calendar fail-closed, auto atomicity, claims, slots, button type =======================
+const BAD_FREEBUSY = {
+  "calendar-level errors, no busy": { calendars: { "cal@x": { errors: [{ domain: "global", reason: "notFound" }] } } },
+  "errors together with busy": { calendars: { "cal@x": { busy: [], errors: [{ reason: "backendError" }] } } },
+  "missing busy list": { calendars: { "cal@x": {} } },
+  "busy is not a list": { calendars: { "cal@x": { busy: "none" } } },
+  "no entry for the calendar": { calendars: {} },
+  "no calendars key": {},
+  "end before start": { calendars: { "cal@x": { busy: [{ start: "2030-01-01T10:00:00Z", end: "2030-01-01T09:00:00Z" }] } } },
+  "unparseable interval": { calendars: { "cal@x": { busy: [{ start: "soon", end: "later" }] } } },
+  "interval without ends": { calendars: { "cal@x": { busy: [{}] } } },
+};
+test("CALENDAR fails CLOSED on a 200 answer that is not a complete, well-formed read of the configured calendar (proposal time and confirmation time)", async () => {
+  for (const [name, body] of Object.entries(BAD_FREEBUSY)) {
+    // at proposal time: nothing is created, the customer is told, a human is called
+    const f = withCalendar({ confirm_mode: "auto" }); const good = net.google;
+    net.google = async (url, opt) => (url.includes("/freeBusy") ? Response.json(body) : good(url, opt));
+    await brain.onCustomer(f.env, f.cfg, wh(PH, "κλείσε", nextId()), "https://bot").catch(() => {});
+    f.ai.next = J({ action: "book", slot: "2030-01-07T10:00", service: "cleaning", name: "Μαρία Π." });
+    await brain.onCustomer(f.env, f.cfg, wh(PH, "κλείσε", nextId()), "https://bot");
+    assert.equal(bookings(f.sqlite).length + proposals(f.sqlite).length, 0, `proposal time: ${name}`);
+    // at confirmation time: a proposal made while the calendar was fine
+    const g = withCalendar({ confirm_mode: "auto" }); const gg = net.google;
+    await say(g, PH, "κλείσε", await goodBook(g)); const yes = proposalButtons(PH).yes;
+    net.google = async (url, opt) => (url.includes("/freeBusy") ? Response.json(body) : gg(url, opt));
+    await press(g, PH, yes);
+    assert.equal(bookings(g.sqlite).length, 0, `confirmation time: ${name}`); assert.equal(proposals(g.sqlite)[0].status, "open", name);
+    assert.equal(g.events.size, 0);
+    net.google = gg; await press(g, PH, yes);
+    assert.equal(bookings(g.sqlite).length, 1, `retry after the calendar recovers: ${name}`);
+  }
+});
+test("CALENDAR: events.list that is malformed fails closed in the reschedule flow; a calendar id WITHOUT credentials fails closed; no calendar id keeps the DB-only mode", async () => {
+  const f = withCalendar({ confirm_mode: "owner" }); const { sqlite } = f;
+  await say(f, PH, "κλείσε", await goodBook(f)); await press(f, PH, proposalButtons(PH).yes); const A = bookings(sqlite)[0].id; await owner(f, "ok", A);
+  const good = net.google;
+  for (const [name, body] of Object.entries({ "no items": {}, "items not a list": { items: "x" }, "event without start": { items: [{ id: "e1", status: "confirmed", end: { dateTime: "2030-01-01T10:00:00Z" } }] }, "event end before start": { items: [{ id: "e1", status: "confirmed", start: { dateTime: "2030-01-01T10:00:00Z" }, end: { dateTime: "2030-01-01T09:00:00Z" } }] } })) {
+    net.google = async (url, opt) => (opt.method === "GET" && url.includes("/events?") ? Response.json(body) : good(url, opt));
+    const before = snapshot2(sqlite);
+    f.ai.next = J({ action: "reschedule", booking_id: A, slot: "2030-01-07T10:00", service: "cleaning", name: "Μαρία Π." });
+    await brain.onCustomer(f.env, f.cfg, wh(PH, "αλλαγή", nextId()), "https://bot");
+    assert.equal(snapshot2(sqlite), before, name); assert.equal(proposals(sqlite).filter((p) => p.type === "reschedule").length, 0, name);
+    f.sqlite.exec("DELETE FROM rate; UPDATE contacts SET paused=0");
+  }
+  // credentials missing although a calendar id is configured: never confirm without checking
+  { const g = fresh({}, { confirm_mode: "auto", gcal_id: "cal@x" });
+    await brain.onCustomer(g.env, g.cfg, wh(PH, "κλείσε", nextId()), "https://bot"); g.ai.next = J({ action: "book", slot: "2030-01-07T10:00", service: "cleaning", name: "Μαρία Π." });
+    await brain.onCustomer(g.env, g.cfg, wh(PH, "κλείσε", nextId()), "https://bot");
+    assert.equal(bookings(g.sqlite).length + proposals(g.sqlite).length, 0, "calendar configured, credentials missing => nothing created");
+    await assert.rejects(brain.availability(g.env, g.cfg, 60), /credentials are missing/); }
+  // no calendar configured at all: unchanged DB-only operation
+  { const g = fresh({}, { confirm_mode: "auto" }); assert.ok(!g.cfg.gcal_id);
+    await say(g, PH, "κλείσε", await goodBook(g)); await press(g, PH, proposalButtons(PH).yes);
+    assert.equal(bookings(g.sqlite, "status='confirmed'").length, 1); }
+});
+const snapshot2 = (sqlite) => JSON.stringify([rows(sqlite, "SELECT id,status FROM bookings ORDER BY id"), rows(sqlite, "SELECT new_id,status FROM replacements ORDER BY new_id"), rows(sqlite, "SELECT id,status FROM proposals ORDER BY id")]);
+
+async function autoSetup() {
+  const f = fresh({}, { confirm_mode: "auto" }); const { sqlite } = f;
+  await say(f, PH, "κλείσε", await goodBook(f)); await press(f, PH, proposalButtons(PH).yes); const A = bookings(sqlite)[0].id;
+  await say(f, PH, "αλλαγή", { action: "reschedule", booking_id: A, slot: await slotAt(f.env, f.cfg, 6), service: "cleaning", name: "Μαρία Π." });
+  return { f, A, yes: proposalButtons(PH).yes };
+}
+test("AUTO RESCHEDULE is atomic: a DB failure at ANY step of request+consume+swap leaves nothing half-done, the button works again; no false success message", async () => {
+  for (const failAt of ["INSERT INTO bookings", "INSERT INTO replacements", "UPDATE proposals SET status='consumed'", "UPDATE replacements SET status='done'", "UPDATE bookings SET status='cancelled'", "UPDATE bookings SET status='confirmed'"]) {
+    const { f, A, yes } = await autoSetup(); const { sqlite } = f;
+    const before = snapshot2(sqlite);
+    const { h, DB } = faulty(f.env.DB); h.fail = failAt;
+    const nSent = textsTo(PH).length;
+    await brain.onCustomer({ ...f.env, DB }, f.cfg, btn(PH, nextId(), yes), "https://bot");
+    assert.equal(snapshot2(sqlite), before, `${failAt}: nothing changed`);
+    assert.deepEqual([bk(sqlite, A).status, proposals(sqlite).find((p) => p.type === "reschedule").status], ["confirmed", "open"]);
+    const msgs = textsTo(PH).slice(nSent).join("\n");
+    assert.match(msgs, /Δεν έγινε καμία αλλαγή/); assert.doesNotMatch(msgs, /άλλαξε|επιβεβαιώθηκε/, "no false success");
+    await press(f, PH, yes);                                   // retry
+    const live = bookings(sqlite, "status IN ('pending','confirmed')");
+    assert.equal(live.length, 1, `${failAt}: exactly one live appointment after the retry`); assert.notEqual(live[0].id, A);
+    assert.deepEqual([bk(sqlite, A).status, live[0].status], ["cancelled", "confirmed"]);
+    assert.equal(rows(sqlite, "SELECT * FROM replacements WHERE status='active'").length, 0);
+    assert.match(lastTo(PH), /άλλαξε/); await press(f, PH, yes);
+    assert.equal(bookings(sqlite, "status IN ('pending','confirmed')").length, 1, "a repeat press does nothing more");
+  }
+});
+test("AUTO RESCHEDULE: concurrent presses give one swap and one message; a failure AFTER the committed swap (calendar) leaves a correct state and no duplicate", async () => {
+  { const { f, A, yes } = await autoSetup(); const { sqlite } = f;
+    await Promise.all([press(f, PH, yes), press(f, PH, yes), press(f, PH, yes)]);
+    assert.deepEqual([bk(sqlite, A).status, bookings(sqlite, "status='confirmed'").length], ["cancelled", 1]);
+    assert.equal(textsTo(PH).filter((t) => /άλλαξε/.test(t)).length, 1, "one 'moved' message"); }
+  { const f = withCalendar({ confirm_mode: "auto" }); const { sqlite } = f;
+    await say(f, PH, "κλείσε", await goodBook(f)); await press(f, PH, proposalButtons(PH).yes); const A = bookings(sqlite)[0].id;
+    await say(f, PH, "αλλαγή", { action: "reschedule", booking_id: A, slot: await slotAt(f.env, f.cfg, 6), service: "cleaning", name: "Μαρία Π." });
+    f.mode.create = "fail"; f.mode.del = "fail";
+    await press(f, PH, proposalButtons(PH).yes);
+    assert.deepEqual([bk(sqlite, A).status, bookings(sqlite, "status='confirmed'").length], ["cancelled", 1], "the database swap is committed and consistent");
+    f.mode.create = "ok"; f.mode.del = "ok"; await brain.retryCalendar(f.env, [f.cfg]);
+    assert.equal(f.events.size, 1, "the hourly retry produces exactly one event (old one removed, new one created)"); }
+  // OWNER mode is unchanged: the replacement waits for the owner's independent approval
+  { const f = fresh(); const { sqlite } = f; await say(f, PH, "κλείσε", await goodBook(f)); await press(f, PH, proposalButtons(PH).yes); const A = bookings(sqlite)[0].id; await owner(f, "ok", A);
+    await say(f, PH, "αλλαγή", { action: "reschedule", booking_id: A, slot: await slotAt(f.env, f.cfg, 6), service: "cleaning", name: "Μαρία Π." });
+    await press(f, PH, proposalButtons(PH).yes);
+    assert.deepEqual([bk(sqlite, A).status, rows(sqlite, "SELECT status FROM replacements")[0].status], ["confirmed", "active"]); }
+});
+
+test("NO FALSE CONFIRMATION: an 'action none' reply that claims a booking/confirmation/cancellation never reaches the customer (EL/EN/RU/greeklish); the real status is sent instead", async () => {
+  const claims = [["Your appointment is confirmed.", "en"], ["Booked! See you tomorrow at 10:00.", "en"], ["Το ραντεβού σας επιβεβαιώθηκε για αύριο.", "el"], ["Το ραντεβού σας κλείστηκε.", "el"], ["To rantevou sas kleistike gia avrio", "el"], ["Ваша запись подтверждена на завтра.", "ru"], ["Я записал вас на 10:00.", "ru"], ["Appointment cancelled.", "en"]];
+  for (const [text, lang] of claims) {
+    const f = fresh(); await say(f, PH, "γεια", { action: "none", reply: text, lang });
+    assert.equal(bookings(f.sqlite).length + proposals(f.sqlite).length, 0);
+    const got = textsTo(PH).join("\n");
+    assert.ok(!got.includes(text), `the claim "${text}" was not forwarded`);
+    assert.match(lastTo(PH), lang === "en" ? /no appointment or request registered/ : lang === "ru" ? /не зарегистрировано/ : /Δεν υπάρχει ραντεβού/);
+  }
+  // with a real booking and a waiting proposal the status is true to the database
+  const g = fresh(); await say(g, PH, "κλείσε", await goodBook(g)); await press(g, PH, proposalButtons(PH).yes);
+  await say(g, PH, "τι έγινε;", { action: "none", reply: "Your appointment is confirmed." });
+  assert.match(lastTo(PH), /σε αναμονή επιβεβαίωσης/, "real status: pending, not confirmed");
+  // a model that says 'cancelled' or 'moved' on a plain 'none' action changes nothing and says nothing false
+  await say(g, PH, "ακύρωση;", { action: "none", reply: "Το ραντεβού σας ακυρώθηκε." });
+  assert.equal(bookings(g.sqlite, "status='pending'").length, 1); assert.doesNotMatch(lastTo(PH), /ακυρώθηκε/);
+  // a handoff reply that claims something is replaced by the fixed handoff text
+  await say(g, PH2, "θέλω άνθρωπο", { action: "handoff", reply: "Έκλεισα το ραντεβού σας.", lang: "el" });
+  assert.doesNotMatch(lastTo(PH2), /Έκλεισα/);
+  // customer cancel: the success message comes from the real state, not from the model
+  await say(g, PH, "ακύρωσε", { action: "cancel", booking_id: bookings(g.sqlite)[0].id, reply: "Θα σε δω αύριο, όλα καλά! (no claim here)" });
+  assert.equal(bookings(g.sqlite)[0].status, "cancelled"); assert.match(lastTo(PH), /Το ραντεβού σας ακυρώθηκε/);
+});
+test("FAQ still works: informational replies (hours, prices, policies, free slots, 'we will confirm') are passed through unchanged", async () => {
+  const faq = ["Ανοίγουμε Δευτέρα με Παρασκευή 09:00-19:00.", "Cleaning costs 60 EUR.", "Appointments are confirmed by our staff.", "Θα σας επιβεβαιώσουμε σύντομα.", "Мы подтвердим запись позже.", "Το ιατρείο κλείνει στις 7 το απόγευμα.", "Free times: Tue 10:00, Wed 11:00. Which do you prefer?"];
+  for (const text of faq) { const f = fresh(); await say(f, PH, "ερώτηση", { action: "none", reply: text }); assert.ok(textsTo(PH).join("\n").includes(text), text); }
+});
+
+test("STRICT SLOT: whole string, real calendar date, time ranges, DST-safe; free slots keep working", async () => {
+  const tz = "Asia/Nicosia"; const { strictLocalToTs, tsToLocal } = await import("../src/slots.js");
+  for (const s of ["2026-12-29T09:00 garbage", "2026-12-29T09:00:00", "x2026-12-29T09:00", "2026-02-30T10:00", "2026-02-29T10:00", "2026-04-31T10:00", "2026-00-10T10:00", "2026-13-01T10:00", "2026-12-00T10:00", "2026-12-32T10:00", "2026-12-29T24:00", "2026-12-29T25:00", "2026-12-29T10:60", "2026-12-29T9:00", "2026-12-29 09:00", " 2026-12-29T09:00", "2026-12-29T09:00\n", "26-12-29T09:00", "", null, undefined, 42, {}, ["2026-12-29T09:00"]]) assert.equal(strictLocalToTs(s, tz), null, JSON.stringify(s));
+  assert.equal(tsToLocal(strictLocalToTs("2026-12-29T09:00", tz), tz), "2026-12-29T09:00");
+  assert.ok(strictLocalToTs("2028-02-29T10:00", tz), "leap day is valid");
+  assert.equal(strictLocalToTs("2027-03-28T03:30", tz), null, "spring-forward gap: that local time does not exist");
+  assert.ok(strictLocalToTs("2027-03-28T04:00", tz) && strictLocalToTs("2027-03-28T02:59", tz));
+  assert.ok(strictLocalToTs("2026-10-25T03:30", tz), "the repeated autumn hour exists (resolved deterministically)");
+  const f = fresh(); const slots = await brain.availability(f.env, f.cfg, 60); assert.ok(slots.length > 5, "free slots still computed");
+  for (const s of slots) assert.equal(strictLocalToTs(tsToLocal(s, f.cfg.timezone), f.cfg.timezone), s, "every offered slot round-trips");
+  for (const slot of ["2026-12-29T09:00 garbage", "2026-02-30T10:00", "2026-12-29T24:00", "2026-12-29T10:60"]) {
+    const g = fresh(); await say(g, PH, "κλείσε", await goodBook(g, { slot }));
+    assert.equal(bookings(g.sqlite).length + proposals(g.sqlite).length, 0, slot);
+  }
+  const ok = fresh(); await say(ok, PH, "κλείσε", await goodBook(ok)); assert.equal(proposals(ok.sqlite).length, 1);
+  const tail = fresh(); await say(tail, PH, "κλείσε", await goodBook(tail, { slot: (await slotAt(tail.env, tail.cfg)) + " garbage" })); assert.equal(proposals(tail.sqlite).length, 0, "valid slot + trailing text is refused");
+});
+
+test("BUTTON TYPE: only a genuine interactive button_reply confirms or declines; list rows, template buttons and mixed payloads never do; legacy owner buttons keep working", async () => {
+  const mkMsg = (from, id, m) => parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "PID" }, messages: [{ from, id, ...m }] } }] }] })[0];
+  const p = mkMsg(PH, "x1", { type: "interactive", interactive: { type: "button_reply", button_reply: { id: "cf:abc", title: "Yes" } } }); assert.equal(p.buttonKind, "button_reply"); assert.equal(p.button, "cf:abc");
+  assert.equal(mkMsg(PH, "x2", { type: "interactive", interactive: { button_reply: { id: "cf:abc", title: "Y" } } }).buttonKind, "button_reply", "older payloads without the subtype");
+  assert.equal(mkMsg(PH, "x3", { type: "interactive", interactive: { type: "list_reply", list_reply: { id: "cf:abc", title: "Y" } } }).buttonKind, "list_reply");
+  assert.equal(mkMsg(PH, "x4", { type: "button", button: { payload: "cf:abc", text: "Y" } }).buttonKind, "template_button");
+  assert.notEqual(mkMsg(PH, "x5", { type: "interactive", interactive: { type: "list_reply", button_reply: { id: "cf:abc", title: "Y" } } }).buttonKind, "button_reply", "subtype says list_reply");
+  assert.notEqual(mkMsg(PH, "x6", { type: "interactive", interactive: { type: "button_reply", button_reply: { id: "cf:abc", title: "Y" }, list_reply: { id: "cf:abc", title: "Y" } } }).buttonKind, "button_reply", "both present => not trusted");
+  assert.equal(mkMsg(PH, "x7", { type: "text", text: { body: "cf:abc" } }).buttonKind, null);
+  const f = fresh({}, { confirm_mode: "auto" }); await say(f, PH, "κλείσε", await goodBook(f)); const yes = proposalButtons(PH).yes; const pid = yes.slice(3);
+  const forged = [
+    { type: "interactive", interactive: { type: "list_reply", list_reply: { id: yes, title: "Yes" } } },
+    { type: "button", button: { payload: yes, text: "Yes" } },
+    { type: "interactive", interactive: { type: "list_reply", button_reply: { id: yes, title: "Yes" } } },
+    { type: "interactive", interactive: { type: "button_reply", button_reply: { id: yes, title: "Yes" }, list_reply: { id: yes, title: "Yes" } } },
+  ];
+  for (const m of forged) { f.ai.next = J({ action: "none", reply: "ok" }); await brain.onCustomer(f.env, f.cfg, parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "PID" }, messages: [{ from: PH, id: nextId(), ...m }] } }] }] })[0], "https://bot"); }
+  assert.equal(bookings(f.sqlite).length, 0, "no forged type created a booking"); assert.equal(proposals(f.sqlite)[0].status, "open");
+  for (const m of forged.slice(0, 2)) { f.ai.next = J({ action: "none", reply: "ok" }); await brain.onCustomer(f.env, f.cfg, parseWebhook({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "PID" }, messages: [{ from: PH, id: nextId(), ...{ ...m, ...(m.interactive ? { interactive: { type: "list_reply", list_reply: { id: "cx:" + pid, title: "No" } } } : { button: { payload: "cx:" + pid, text: "No" } }) } }] } }] }] })[0], "https://bot"); }
+  assert.equal(proposals(f.sqlite)[0].status, "open", "a list row / template button cannot decline either");
+  await press(f, PH, yes); assert.equal(bookings(f.sqlite).length, 1);
+  // legacy owner buttons are untouched
+  const g = fresh(); await say(g, PH, "κλείσε", await goodBook(g)); await press(g, PH, proposalButtons(PH).yes); const b = bookings(g.sqlite)[0]; await owner(g, "ok", b.id);
+  assert.equal(bk(g.sqlite, b.id).status, "confirmed");
+});
+
 for (const [name, fn] of tests.filter(([n]) => !process.env.ONLY || new RegExp(process.env.ONLY).test(n))) {
   try { await fn(); process.stdout.write(`  ✓ ${name}\n`); }
   catch (e) { failed++; process.stdout.write(`  ✗ ${name}\n    ${String(e.stack || e).split("\n").slice(0, 8).join("\n    ")}\n`); }
