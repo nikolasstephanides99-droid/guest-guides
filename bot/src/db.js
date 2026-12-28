@@ -1,5 +1,5 @@
 // D1 storage. Minimisation: bookings keep name, phone, service and slot (the old `reason` column is kept for old rows only and is no longer written or shown).
-import { findSensitive } from "./privacy.js";
+import { findSensitive, safeDeliveryError } from "./privacy.js";
 // Raw chat text lives in `messages` and is deleted after RETENTION_DAYS.
 
 export const SCHEMA = [
@@ -279,7 +279,7 @@ export async function unsyncedBookings(db, client, limit = 20) {
 export async function logDelivery(db, d) {
   await db
     .prepare(`INSERT INTO deliveries (client, phone, kind, ref, wa_id, status, error, ts) VALUES (?,?,?,?,?,?,?,?)`)
-    .bind(d.client, d.phone, d.kind, d.ref || null, d.wa_id || null, d.status, d.error || null, now())
+    .bind(d.client, d.phone, d.kind, d.ref || null, d.wa_id || null, d.status, safeDeliveryError(d.error), now())
     .run();
 }
 
@@ -289,7 +289,7 @@ export async function setDeliveryStatus(db, waId, status, error = null) {
   const row = await db.prepare(`SELECT id, status FROM deliveries WHERE wa_id=?`).bind(waId).first();
   if (!row) return false;
   if (status !== "failed" && (RANK[status] || 0) <= (RANK[row.status] || 0)) return false;
-  await db.prepare(`UPDATE deliveries SET status=?, error=COALESCE(?, error) WHERE id=?`).bind(status, error, row.id).run();
+  await db.prepare(`UPDATE deliveries SET status=?, error=COALESCE(?, error) WHERE id=?`).bind(String(status).slice(0, 20), safeDeliveryError(error), row.id).run();
   return true;
 }
 

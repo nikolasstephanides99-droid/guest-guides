@@ -182,6 +182,7 @@ test("COST: a normal message / proposal / Yes press / status question stay insid
   assert.equal(out.sensitive.ai, 0); assert.equal(out.sensitive.google, 0, "no calendar request for a sensitive message");
   for (const [k, v] of Object.entries(out)) assert.ok(v.ai <= 1, `${k}: at most one AI call`);
   assert.ok(out.faq.google <= 2 && out.status.google <= 2, "calendar requests per informational message");
+  assert.equal(out.status.ai + out.status.google, 0, "a status question needs no AI and no calendar request");
   assert.equal(out.propose.google, 1, "proposal reuses the calendar answer of the same message"); assert.ok(out.yes.google <= 2, "Yes press: one availability check + one event");
   const cap = { faq: 14, propose: 19, yes: 17, status: 16, sensitive: 15, dup: 6 }; for (const [k, v] of Object.entries(cap)) assert.ok(out[k].db <= v, `${k}: D1 statements ${out[k].db} > ${v}`);
   assert.equal(out.dup.wa + out.dup.ai + out.dup.google, 0, "a duplicate webhook costs no AI, calendar or WhatsApp request");

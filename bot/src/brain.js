@@ -3,6 +3,7 @@ import * as db from "./db.js";
 import * as wa from "./wa.js";
 import * as gcal from "./gcal.js";
 import * as auth from "./auth.js";
+import { isStatusQuestion } from "./status-intent.js";
 import { findSensitive, isEmergency, isSensitive, replyIsSensitive, minimize, maskPersonal, REDACTED, TOO_LONG, logErr } from "./privacy.js";
 import { complete } from "./ai.js";
 import { freeSlots, slotsForPrompt, slotsForCustomer, strictLocalToTs, tsToLocal, human } from "./slots.js";
@@ -121,6 +122,15 @@ export async function onCustomer(env, cfg, msg, origin) {
     if (!before) await say(pick(cfg.ai_disclosure, lang));
     await say(pick(cfg.handoff_text, lang));
     await handoff(env, cfg, phone, origin);
+    return;
+  }
+
+  // Narrow deterministic path: a clear "what are my appointments / what is the status" question is answered from the
+  // database alone. No AI call, no calendar request, no free-text model claim. Runs only after the privacy, rate-limit,
+  // pause, proposal-button and human-request checks above.
+  if (isStatusQuestion(msg.text)) {
+    if (!before) await say(pick(cfg.ai_disclosure, lang));
+    await say(await verifiedStatus(env, cfg, phone, lang));
     return;
   }
 

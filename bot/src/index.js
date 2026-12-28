@@ -60,16 +60,18 @@ export default {
 };
 
 async function handle(env, clients, body, origin) {
+  // A tenant is chosen ONLY by the WhatsApp phone_number_id that the operator configured (client file or WA_PHONE_ID).
+  // An unknown or missing id is dropped before any database, AI or WhatsApp work, and a webhook never changes configuration.
+  const byPhoneId = (id) => (typeof id === "string" && id ? clients.find((c) => c.wa_phone_id === id) : undefined);
   // Delivery receipts for messages we sent: update the real outcome (sent/delivered/read/failed).
   for (const st of wa.parseStatuses(body)) {
+    if (!byPhoneId(st.phoneId)) continue;
     await db.setDeliveryStatus(env.DB, st.id, st.status, st.status === "failed" ? String(st.code ?? "failed") : null).catch((e) => logErr("status error", e));
   }
   for (const msg of wa.parseWebhook(body)) {
     if (msg.ignore) continue; // reactions
-    // Match the client by its WhatsApp number id; the Meta test number falls back to the first client.
-    const cfg = clients.find((c) => c.wa_phone_id === msg.phoneId) || (clients.length === 1 ? clients[0] : null);
-    if (!cfg) { console.log("No client for phone id", msg.phoneId); continue; }
-    cfg.wa_phone_id = msg.phoneId;
+    const cfg = byPhoneId(msg.phoneId);
+    if (!cfg) { console.log("Webhook for an unknown phone number id was dropped"); continue; }
     try { // one failing message must not drop the rest of the batch
       if (cfg.owner_phone && msg.from === cfg.owner_phone) await onOwner(env, cfg, msg, origin);
       else await onCustomer(env, cfg, msg, origin);

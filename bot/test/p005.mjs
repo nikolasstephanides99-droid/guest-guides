@@ -280,7 +280,7 @@ test("MULTI-TENANT isolation under load: two businesses, same phones, interleave
   await brain.onOwner(f.env, B, btn("35799000002", nextId(), `no:${A1}`), "https://bot"); await brain.onOwner(f.env, B, btn("35799000002", nextId(), `ok:${A1}`), "https://bot");
   assert.equal(bk(f.sqlite, A1).status, "confirmed"); assert.equal(bk(f.sqlite, A1).client, f.cfg.id);
   // the AI prompt of A never mentions B's booking and vice versa
-  f.ai.next = J({ reply: "ok" }); await brain.onCustomer(f.env, f.cfg, wh(PH, "τι ραντεβού έχω;", nextId()), "https://bot"); assert.ok(!JSON.stringify(f.ai.last).includes(bb.id)); invariants(f.sqlite, "tenants");
+  f.ai.next = J({ reply: "ok" }); await brain.onCustomer(f.env, f.cfg, wh(PH, "ποια είναι η διεύθυνση σας;", nextId()), "https://bot"); assert.ok(!JSON.stringify(f.ai.last).includes(bb.id)); invariants(f.sqlite, "tenants");
 });
 
 for (const [name, fn] of tests.filter(([n]) => !process.env.ONLY || new RegExp(process.env.ONLY).test(n))) {

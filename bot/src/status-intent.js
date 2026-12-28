@@ -1,7 +1,7 @@
-// PROTOTYPE (not wired into the bot): deterministic detection of "what are my appointments / what is the status?"
+// Used by onCustomer AFTER the privacy / rate-limit / human checks and BEFORE any AI call: deterministic detection of "what are my appointments / what is the status?"
 // questions in EL/EN/RU/greeklish. If wired, such a message would be answered from the database (verifiedStatus) with
 // NO AI call: cheaper and with no free-text model claim. It is intentionally narrow: anything not clearly a status
-// question returns false and keeps the existing flow. See bot/PROTOTYPE-status-intent.md.
+// question returns false and keeps the existing flow (see docs/AI-RELIABILITY.md).
 const norm = (s) => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/ς/g, "σ").replace(/ё/g, "е").replace(/\s+/g, " ").trim();
 
 const STATUS = [

@@ -97,3 +97,16 @@ export function safeErr(e) {
   return code === null ? name : `${name} (${code})`;
 }
 export const logErr = (label, e) => console.log(label, safeErr(e));
+
+// A provider error code is only ever a small integer (Meta: e.g. 131047). Anything else (strings, objects, long numbers:
+// a provider field can hold anything, even secrets) becomes "error" BEFORE it is logged or stored.
+export const safeCode = (c) => {
+  const n = typeof c === "number" ? c : typeof c === "string" && /^\d{1,6}$/.test(c) ? Number(c) : NaN;
+  return Number.isInteger(n) && n >= 1 && n <= 999999 ? n : null;
+};
+// Stored delivery error text: only fixed words or a small integer.
+export const safeDeliveryError = (e) => {
+  if (e === null || e === undefined || e === "") return null;
+  const s = String(e);
+  return s === "window_closed_24h" || s === "network" || s === "error" || s === "failed" || /^\d{1,6}$/.test(s) ? s : "error";
+};

@@ -1,5 +1,5 @@
 // WhatsApp Cloud API (Meta). Messages inside the 24h customer window are free.
-import { logErr, safeErr } from "./privacy.js";
+import { logErr, safeCode } from "./privacy.js";
 const API = "https://graph.facebook.com/v21.0";
 
 // ok = Meta ACCEPTED the message (it may still fail later: see parseStatuses). id = WhatsApp message id.
@@ -18,9 +18,9 @@ async function send(env, phoneId, payload) {
     logErr("WA send network error", e);
     return { ok: false, id: null, status: 0, code: "network", error: { message: "network error" } };
   }
-  if (!r.ok) console.log("WA send failed", r.status, body.error?.code ?? "", "" ); // never the whole body: it can echo the number / text
-  const code = body.error?.code;
-  return { ok: r.ok, id: body.messages?.[0]?.id || null, status: r.status, code, windowClosed: code === 131047, error: body.error };
+  if (!r.ok) console.log("WA send failed", r.status, safeCode(body.error?.code) ?? ""); // never the whole body: it can echo the number / text
+  const code = safeCode(body.error?.code); // never a raw provider field
+  return { ok: r.ok, id: body.messages?.[0]?.id || null, status: r.status, code, windowClosed: code === 131047 };
 }
 
 export const sendText = (env, phoneId, to, text) =>
@@ -65,24 +65,26 @@ export function parseWebhook(body) {
   const out = [];
   for (const e of Array.isArray(body?.entry) ? body.entry : []) {
     for (const c of Array.isArray(e?.changes) ? e.changes : []) {
-      const v = c.value || {};
-      const phoneId = v.metadata?.phone_number_id;
-      const names = Object.fromEntries((v.contacts || []).map((x) => [x.wa_id, x.profile?.name]));
+      const v = c && typeof c.value === "object" && c.value ? c.value : {};
+      const phoneId = typeof v.metadata?.phone_number_id === "string" ? v.metadata.phone_number_id : null;
+      const names = Object.fromEntries((Array.isArray(v.contacts) ? v.contacts : []).filter((x) => x && typeof x === "object" && typeof x.wa_id === "string").map((x) => [x.wa_id, typeof x.profile?.name === "string" ? x.profile.name : undefined]));
       for (const m of Array.isArray(v.messages) ? v.messages : []) {
-        if (!m || typeof m !== "object") continue; // malformed entry
-        let text = "", button = null, buttonKind = null, unsupported = null, ignore = false;
-        if (m.type === "text") text = typeof m.text?.body === "string" ? m.text.body : "";
-        else if (m.type === "interactive") {
-          // buttonKind says WHAT was pressed: only a genuine reply button ("button_reply") may confirm a booking proposal.
-          const i = m.interactive || {};
-          const genuine = i.button_reply && !i.list_reply && (i.type === undefined || i.type === "button_reply");
-          const r = genuine ? i.button_reply : i.list_reply || i.button_reply;
-          button = r?.id; text = r?.title || ""; buttonKind = genuine ? "button_reply" : r ? "list_reply" : null;
-        } else if (m.type === "button") { button = m.button?.payload; text = m.button?.text || ""; buttonKind = "template_button"; }
-        else if (m.type === "reaction") ignore = true; // an emoji reaction needs no reply
-        else unsupported = String(m.type || "unknown"); // audio, voice, image, video, document, sticker, location, contacts, unsupported...
-        if (!ignore && !unsupported && !String(text).trim() && !button) unsupported = "empty";
-        out.push({ phoneId, from: m.from, waId: m.id, text, button, buttonKind, unsupported, ignore, profileName: names[m.from] });
+        if (!m || typeof m !== "object" || typeof m.from !== "string" || typeof m.id !== "string") continue; // malformed entry: skipped, siblings still processed
+        try {
+          let text = "", button = null, buttonKind = null, unsupported = null, ignore = false;
+          if (m.type === "text") text = typeof m.text?.body === "string" ? m.text.body : "";
+          else if (m.type === "interactive") {
+            // buttonKind says WHAT was pressed: only a genuine reply button ("button_reply") may confirm a booking proposal.
+            const i = m.interactive || {};
+            const genuine = i.button_reply && !i.list_reply && (i.type === undefined || i.type === "button_reply");
+            const r = genuine ? i.button_reply : i.list_reply || i.button_reply;
+            button = r?.id; text = r?.title || ""; buttonKind = genuine ? "button_reply" : r ? "list_reply" : null;
+          } else if (m.type === "button") { button = m.button?.payload; text = m.button?.text || ""; buttonKind = "template_button"; }
+          else if (m.type === "reaction") ignore = true; // an emoji reaction needs no reply
+          else unsupported = String(m.type || "unknown"); // audio, voice, image, video, document, sticker, location, contacts, unsupported...
+          if (!ignore && !unsupported && !String(text).trim() && !button) unsupported = "empty";
+          out.push({ phoneId, from: m.from, waId: m.id, text, button, buttonKind, unsupported, ignore, profileName: names[m.from] });
+        } catch { /* one malformed message never blocks its siblings */ }
       }
     }
   }
@@ -92,8 +94,12 @@ export function parseWebhook(body) {
 // Delivery receipts: [{id, status: sent|delivered|read|failed, code}] for messages we sent earlier.
 export function parseStatuses(body) {
   const out = [];
-  for (const e of body.entry || [])
-    for (const c of e.changes || [])
-      for (const st of c.value?.statuses || []) out.push({ id: st.id, status: st.status, code: st.errors?.[0]?.code ?? null });
+  const arr = (x) => (Array.isArray(x) ? x : []);
+  for (const e of arr(body?.entry))
+    for (const c of arr(e?.changes))
+      for (const st of arr(c?.value?.statuses)) {
+        if (!st || typeof st !== "object" || typeof st.id !== "string" || typeof st.status !== "string") continue; // malformed item: skipped, siblings still processed
+        out.push({ id: st.id, status: st.status, phoneId: typeof c.value?.metadata?.phone_number_id === "string" ? c.value.metadata.phone_number_id : null, code: safeCode(Array.isArray(st.errors) ? st.errors[0]?.code : null) });
+      }
   return out;
 }
