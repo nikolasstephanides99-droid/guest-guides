@@ -140,7 +140,7 @@ export async function onCustomer(env, cfg, msg, origin) {
 
   const L = ["el", "en", "ru"].includes(out.lang) ? out.lang : lang;
   if (L !== contact.lang) await db.upsertContact(DB, cfg.id, phone, { lang: L });
-  let reply = String(out.reply || "").trim();
+  let reply = typeof out.reply === "string" ? out.reply.trim() : ""; // a non-string reply (object, number) is ignored, never printed
   const modelSaidNothing = !reply;
   // The model may not announce an outcome: if it does, the customer gets the real status from the database instead.
   // Sensitive model output stops EVERYTHING: no action (book / cancel / reschedule) runs, nothing from it is forwarded or

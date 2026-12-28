@@ -63,14 +63,15 @@ export function timingSafeEqual(a, b) {
 // Flatten a webhook payload into simple incoming messages.
 export function parseWebhook(body) {
   const out = [];
-  for (const e of body.entry || []) {
-    for (const c of e.changes || []) {
+  for (const e of Array.isArray(body?.entry) ? body.entry : []) {
+    for (const c of Array.isArray(e?.changes) ? e.changes : []) {
       const v = c.value || {};
       const phoneId = v.metadata?.phone_number_id;
       const names = Object.fromEntries((v.contacts || []).map((x) => [x.wa_id, x.profile?.name]));
-      for (const m of v.messages || []) {
+      for (const m of Array.isArray(v.messages) ? v.messages : []) {
+        if (!m || typeof m !== "object") continue; // malformed entry
         let text = "", button = null, buttonKind = null, unsupported = null, ignore = false;
-        if (m.type === "text") text = m.text?.body ?? "";
+        if (m.type === "text") text = typeof m.text?.body === "string" ? m.text.body : "";
         else if (m.type === "interactive") {
           // buttonKind says WHAT was pressed: only a genuine reply button ("button_reply") may confirm a booking proposal.
           const i = m.interactive || {};
