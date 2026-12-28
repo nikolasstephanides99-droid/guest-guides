@@ -205,6 +205,27 @@ test("reject of a pending original cascades atomically on real D1; rollback, ret
   }
 });
 
+test("final P0-02 fix on real D1: changes() gates the 2nd INSERT; a pre-existing identical booking is never attached", async () => {
+  const i = ++k, oid = `fo${i}`, ts = Date.now(), start = base + (4000 + i * 8) * H;
+  await db.addBooking(DB, mk(oid, base + (3990 + i * 8) * H));
+  const twin = mk(`twin${i}`, start, "pending");
+  await DB.prepare("INSERT INTO bookings (id,client,phone,name,service,reason,start,end,status,gcal_id,created) VALUES (?,?,?,?,?,?,?,?,'pending',NULL,?)")
+    .bind(twin.id, twin.client, twin.phone, twin.name, twin.service, twin.reason, twin.start, twin.end, ts).run();
+  const before = await snapshot();
+  assert.equal((await db.requestReplacement(DB, twin, oid, ts)).ok, false);
+  assert.equal(await snapshot(), before, "nothing attached or changed");
+  // direct proof of the SQL feature on D1: changes() is 0 after a statement that wrote nothing, 1 after one that wrote
+  const r = await DB.batch([
+    DB.prepare("INSERT INTO bookings (id,client,phone,name,service,reason,start,end,status,created) SELECT 'chg-x','c','p','n','s','',1,2,'pending',1 WHERE 1=0"),
+    DB.prepare("SELECT changes() AS c"),
+    DB.prepare("INSERT INTO bookings (id,client,phone,name,service,reason,start,end,status,created) VALUES ('chg-y','c','p','n','s','',3,4,'cancelled',1)"),
+    DB.prepare("SELECT changes() AS c"),
+  ]);
+  assert.equal(r[1].results[0].c, 0); assert.equal(r[3].results[0].c, 1);
+  // a normal request with the same ts works
+  assert.deepEqual(await db.requestReplacement(DB, mk(`ok${i}`, start + 72 * H, "pending"), oid, ts), { ok: true });
+});
+
 test("RACE: approve / reject / customer-cancel / owner-cancel / expire running together never leave a partial state (60 rounds)", async () => {
   const ops = {
     approve: (s) => brain.confirm(env, cfg, { id: s.newId, client: cfg.id, phone: "35799111111", service: "cleaning", start: 0 }),

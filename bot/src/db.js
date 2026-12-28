@@ -107,10 +107,12 @@ export async function requestReplacement(db, b, oldId, ts = now()) {
       insertBookingStmt(db, b, oldId, oldId, ts),
       // The request is created only for the row the FIRST statement just inserted: same id, client, phone, times
       // and creation timestamp. A pre-existing booking (another business, another customer, or a replayed id)
-      // can never match, even when the first statement inserted nothing.
+      // can never match, even when the first statement inserted nothing. `changes()` (rows written by the statement
+      // that ran just before, in the same transaction) must be exactly 1: if the first INSERT wrote nothing, this
+      // one writes nothing, whatever the existing rows look like. Does not rely on UUID or timestamp uniqueness.
       db
         .prepare(`INSERT INTO replacements (new_id, old_id, client, phone, status, ts, expires_at)
-          SELECT ?,?,?,?, 'active', ?, ? WHERE EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND phone=? AND status='pending' AND start=? AND end=? AND created=?)`)
+          SELECT ?,?,?,?, 'active', ?, ? WHERE EXISTS (SELECT 1 FROM bookings WHERE id=? AND client=? AND phone=? AND status='pending' AND start=? AND end=? AND created=?) AND changes()=1`)
         .bind(b.id, oldId, b.client, b.phone, ts, ts + REPLACEMENT_TTL_MS, b.id, b.client, b.phone, b.start, b.end, ts),
     ]);
   } catch (e) {

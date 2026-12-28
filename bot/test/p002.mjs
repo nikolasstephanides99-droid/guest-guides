@@ -764,6 +764,26 @@ test("REJECT vs CREATE race, both orders, deterministic; rollback and retry", as
   }
 });
 
+
+// ---------------- Final P0-02 fix: second INSERT only if the first one really inserted ----------------
+test("PRE-EXISTING booking with identical id/client/phone/start/end/created: the request is NOT attached (first INSERT wrote 0 rows)", async () => {
+  const f = fresh(); const { env, cfg, sqlite } = f; const A = await bookConfirmed(f);
+  const ts = Date.now(), start = Date.now() + 33 * 864e5;
+  const twin = { ...mkB(cfg, "twin-id", PH, start), status: "pending" };
+  // a booking that is byte-for-byte what the new one would be, created by someone else earlier (even same ts)
+  sqlite.prepare("INSERT INTO bookings (id,client,phone,name,service,reason,start,end,status,gcal_id,created) VALUES (?,?,?,?,?,?,?,?,'pending',NULL,?)")
+    .run(twin.id, twin.client, twin.phone, twin.name, twin.service, twin.reason, twin.start, twin.end, ts);
+  const before = snapshot(sqlite);
+  const r = await db.requestReplacement(env.DB, twin, A, ts);
+  assert.equal(r.ok, false);
+  assert.equal(snapshot(sqlite), before, "no request row created; nothing changed");
+  assert.equal(rows(sqlite, "SELECT * FROM replacements").length, 0);
+  await brain.expireReplacements(env, [cfg]);
+  assert.equal(bk(sqlite, "twin-id").status, "pending", "pre-existing booking untouched");
+  // a normal request with the same ts still works
+  assert.deepEqual(await db.requestReplacement(env.DB, mkB(cfg, "fresh-id", PH, start + 5 * 864e5), A, ts), { ok: true });
+});
+
 const only = process.env.ONLY ? new RegExp(process.env.ONLY) : null; // e.g. ONLY=APPROVED node test/p002.mjs
 for (const [name, fn] of tests.filter(([n]) => !only || only.test(n))) {
   try { await fn(); process.stdout.write(`  ✓ ${name}\n`); }
