@@ -417,6 +417,34 @@ test("EMERGENCY (EL/EN/RU/greeklish): fixed emergency notice (112, no diagnosis,
   const g = fresh(); await brain.onCustomer(g.env, g.cfg, wh(PH, "Έχω διαβήτη", "em-2"), "https://bot"); assert.ok(!textsTo(PH).some((x) => /112/.test(x)), "no emergency notice for a non-emergency sensitive message");
 });
 
+
+test("EMERGENCY while PAUSED or RATE-LIMITED: fixed notice still sent, bounded (3 per 10 min), deduplicated, no AI, nothing stored raw, no human-reply promise", async () => {
+  const f = fresh(); await db.upsertContact(f.env.DB, f.cfg.id, PH, { paused: Date.now() });
+  const say = (txt, id) => brain.onCustomer(f.env, f.cfg, wh(PH, txt, id), "https://bot");
+  await say("I have heavy bleeding zq1", "ep-1"); await say("I have heavy bleeding zq1", "ep-1"); // duplicate webhook
+  assert.equal(textsTo(PH).filter((x) => /112/.test(x)).length, 1, "notice once, duplicate ignored"); assert.equal(f.ai.calls, 0);
+  assert.ok(!allRows(f.sqlite).includes("zq1") && !outgoing().includes("zq1")); assert.equal(toOwner().length, 0, "paused: owner already has the chat, no new forward");
+  assert.doesNotMatch(textsTo(PH).join(" "), /σύντομα|soon|immediately/i);
+  for (let i = 2; i < 8; i++) await say("heavy bleeding " + i, "ep-" + i); // bounded
+  assert.equal(textsTo(PH).filter((x) => /112/.test(x)).length, 3, "anti-spam bound");
+  // a non-emergency message while paused stays silent
+  await say("Θέλω ραντεβού", "ep-n"); assert.equal(textsTo(PH).filter((x) => /112/.test(x)).length, 3); assert.equal(f.ai.calls, 0);
+  // rate-limited (not paused): the notice is still sent
+  const g = fresh(); for (let i = 0; i < 16; i++) { g.ai.next = J({ reply: "ok" }); await brain.onCustomer(g.env, g.cfg, wh(PH2, "Καλημέρα " + i, "rl-e" + i), "https://bot"); }
+  await brain.onCustomer(g.env, g.cfg, wh(PH2, "δυσκολία στην αναπνοή", "rl-em"), "https://bot");
+  assert.ok(textsTo(PH2).some((x) => /112/.test(x)), "rate-limited chat still gets the emergency notice");
+});
+
+test("LOGS allowlist: arbitrary error codes / names / status values are never logged", async () => {
+  const { safeErr } = await import("../src/privacy.js");
+  assert.equal(safeErr(Object.assign(new Error("x"), { code: "SYNTHETIC_TOKEN_ABC" })), "Error");
+  assert.equal(safeErr(Object.assign(new Error("x"), { code: "SQLITE_CONSTRAINT", name: "TypeError" })), "TypeError (SQLITE_CONSTRAINT)");
+  assert.equal(safeErr(Object.assign(new Error("x"), { status: 503 })), "Error (503)");
+  for (const bad of [{ status: "SYNTHETIC_TOKEN_ABC" }, { status: 99999 }, { code: 12.5 }, { code: "ECONNRESET_ABC" }, { name: "SYNTHETIC_NAME" }]) assert.doesNotMatch(safeErr(Object.assign(new Error("m"), bad)), /SYNTHETIC|99999|12\.5|_ABC/);
+  logs.length = 0; const f = fresh(); f.ai.err = Object.assign(new Error("m"), { code: "SYNTHETIC_TOKEN_ABC", name: "SYNTHETIC_NAME" });
+  await brain.onCustomer(f.env, f.cfg, wh(PH, "Καλημέρα", "lg-c"), "https://bot"); assert.ok(logs.length && !logs.join("\n").includes("SYNTHETIC"));
+});
+
 for (const [name, fn] of tests.filter(([n]) => !process.env.ONLY || new RegExp(process.env.ONLY).test(n))) {
   try { await fn(); process.stdout.write(`  ✓ ${name}\n`); }
   catch (e) { failed++; process.stdout.write(`  ✗ ${name}\n    ${String(e.stack || e).split("\n").slice(0, 9).join("\n    ")}\n`); }

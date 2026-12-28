@@ -87,10 +87,13 @@ export const maskPersonal = (text, max = 600) => String(text ?? "").replace(/[\w
 // Error text for logs: NEVER the message (provider, database, calendar and WhatsApp errors can echo what the customer
 // wrote, and no prefix is trustworthy). Only the error class name and a short technical status/code, both checked
 // against a strict character set, so no free text can pass through.
+const ERR_NAMES = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "AbortError", "TimeoutError"]);
+const ERR_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "ABORT_ERR", "SQLITE_BUSY", "SQLITE_CONSTRAINT", "SQLITE_ERROR", "D1_ERROR"]);
 export function safeErr(e) {
-  const name = /^[A-Za-z]{1,40}$/.test(String(e?.name ?? "")) ? e.name : "Error";
+  const name = ERR_NAMES.has(e?.name) ? e.name : "Error";
   const c = e?.status ?? e?.code;
-  const code = (typeof c === "number" && Number.isFinite(c)) || (typeof c === "string" && /^[A-Z0-9_]{1,30}$/.test(c)) ? c : null;
+  // only an HTTP-style status (100-599) or a code from the allowlist: provider fields can hold anything
+  const code = Number.isInteger(c) && c >= 100 && c <= 599 ? c : typeof c === "string" && ERR_CODES.has(c) ? c : null;
   return code === null ? name : `${name} (${code})`;
 }
 export const logErr = (label, e) => console.log(label, safeErr(e));

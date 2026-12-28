@@ -74,13 +74,17 @@ export async function onCustomer(env, cfg, msg, origin) {
   const before = await db.getContact(DB, cfg.id, phone);
   const lang = msg.unsupported ? before?.lang || "el" : detectLang(msg.text) === "en" && before?.lang ? before.lang : detectLang(msg.text);
   const contact = await db.upsertContact(DB, cfg.id, phone, { lang: msg.unsupported ? before?.lang : lang, last_in: Date.now(), name: before?.name || undefined });
-  if (contact.paused && Date.now() - contact.paused < PAUSE_MS) return; // a human is handling it
-
   const say = async (text) => {
     const r = await deliver(env, cfg, { to: phone, kind: "reply", text });
     await db.logMessage(DB, cfg.id, phone, r.ok ? "bot" : "system", r.ok ? text : `NOT SENT: ${text}`, r.ok ? r.id : null);
     return r;
   };
+
+  // A recognised emergency always gets the fixed notice, even while a human has the chat (paused) or the rate limit is
+  // reached. Bounded: at most 3 notices per phone per 10 minutes (own counter); duplicate webhooks never get here twice.
+  // Fixed text only: no AI, nothing of the message is stored or forwarded, no promise of a human reply time.
+  if (emergency && (env.SIM || (await db.hit(DB, `em:${cfg.id}:${phone}`, 10 * 60e3, 3)).allowed)) await say(pick(T.emergency, lang));
+  if (contact.paused && Date.now() - contact.paused < PAUSE_MS) return; // a human is handling it
 
   // Abuse protection per phone number (not for the simulator). The "slow down" notice is sent once per window; after that: silence, no AI cost.
   if (!env.SIM) {
@@ -100,7 +104,6 @@ export async function onCustomer(env, cfg, msg, origin) {
 
   if (sensitive.length) { // never stored, never sent to the AI, never forwarded: fixed message + safe handoff (no excerpt)
     if (!before) await say(pick(cfg.ai_disclosure, lang));
-    if (emergency) await say(pick(T.emergency, lang)); // fixed emergency notice first: no diagnosis, no promise of an immediate reply
     await say(pick(T.sensitive, lang));
     await handoff(env, cfg, phone, origin, true, emergency);
     return;
