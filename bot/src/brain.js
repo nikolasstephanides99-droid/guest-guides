@@ -174,10 +174,13 @@ export async function onCustomer(env, cfg, msg, origin) {
     }
   } else if (action === "cancel" && out.booking_id) {
     const b = await db.getBooking(DB, out.booking_id);
-    if (b && b.phone === phone && b.client === cfg.id) {
-      const res = await cancel(env, cfg, b, "customer");
-      if (!res.done) reply = pick(T.stale, L); // already changed by someone else: do not claim a cancellation
-      else reply = `${pick(T.cancelled, L)}\n${pick(cfg.services.find((s) => s.id === b.service)?.name, L)}, ${human(b.start, cfg.timezone, L)}`; // from the real state, not the model's words
+    if (b && b.phone === phone && b.client === cfg.id && ["pending", "confirmed"].includes(b.status)) {
+      // The model can only ASK for a cancellation: the customer must press Yes on a deterministic summary (single use, 15 min).
+      const r = await proposeCancel(env, cfg, phone, b, L);
+      if (r.ask) reply = `${before ? "" : pick(cfg.ai_disclosure, L) + "\n\n"}${r.ask}`;
+      else { if (!before) await say(pick(cfg.ai_disclosure, L)); reply = ""; return; }
+    } else if (b && b.phone === phone && b.client === cfg.id) {
+      reply = pick(T.nobooking, L); // already cancelled / rejected: say so, never claim a new cancellation
     } else {
       reply = pick(T.nobooking, L); // invalid / foreign booking id: do not confirm a cancellation that did not happen
       await handoff(env, cfg, phone, origin);
@@ -372,12 +375,32 @@ async function propose(env, cfg, phone, out, L, contact, old = null) {
 
 // The ONLY confirmation path: a genuine interactive button reply (parsed from the signed webhook), same tenant, same
 // verified sender, unexpired, single use. No AI is involved.
+async function proposeCancel(env, cfg, phone, b, L) {
+  const p = { client: cfg.id, phone, type: "cancel", service: b.service, name: b.name, start: b.start, end: b.end, original_id: b.id };
+  const id = await db.createProposal(env.DB, p);
+  const svc = pick(cfg.services.find((s) => s.id === b.service)?.name, L), when = human(b.start, cfg.timezone, L);
+  const text = { el: `Να ακυρώσω αυτό το ραντεβού;\n${svc}\n${when}`, en: `Shall I cancel this appointment?\n${svc}\n${when}`, ru: `Отменить эту запись?\n${svc}\n${when}` }[L];
+  const r = await deliver(env, cfg, { to: phone, kind: "proposal", ref: id, text, buttons: [{ id: `cf:${id}`, title: pick(BTN.yes, L) }, { id: `cx:${id}`, title: pick(BTN.no, L) }] });
+  await db.logMessage(env.DB, cfg.id, phone, r.ok ? "bot" : "system", r.ok ? text : `NOT SENT: ${text}`, r.ok ? r.id : null);
+  if (!r.ok) { await db.closeProposal(env.DB, cfg.id, phone, id, "cancelled"); return { ask: pick(T.error, L) }; }
+  return { proposed: true };
+}
+
 async function onProposalButton(env, cfg, msg, yes, id, L, say, origin) {
   const phone = msg.from;
   const p = await db.getProposal(env.DB, cfg.id, phone, id); // other tenant / other phone => not found
   if (!p || p.status !== "open") return say(pick(T.proposalGone, L));
   if (!yes) return say(pick((await db.closeProposal(env.DB, cfg.id, phone, id, "cancelled")) ? T.proposalDeclined : T.proposalGone, L));
   if (p.expires_at <= Date.now()) { await db.closeProposal(env.DB, cfg.id, phone, id, "expired"); return say(pick(T.proposalExpired, L)); }
+  if (p.type === "cancel") { // customer cancellation: the booking is revalidated, then ONE transaction cancels + cascades + consumes the proposal
+    const bk = p.original_id ? await db.getBookingOf(env.DB, cfg.id, p.original_id) : null;
+    if (!bk || bk.phone !== phone || !["pending", "confirmed"].includes(bk.status)) { await db.closeProposal(env.DB, cfg.id, phone, id, "cancelled"); return say(pick(T.nobooking, L)); }
+    let res;
+    try { res = await cancel(env, cfg, bk, "customer", { proposalId: p.id, phone }); }
+    catch (e) { logErr("cancel transaction failed", e); return say(pick(T.retry, L)); } // rolled back: proposal still open, booking untouched
+    if (!res.done) { const again = await db.getProposal(env.DB, cfg.id, phone, id); if (again?.status === "open") await db.closeProposal(env.DB, cfg.id, phone, id, "cancelled"); return say(pick(again?.status === "open" ? T.stale : T.proposalGone, L)); }
+    return say(`${pick(T.cancelled, L)}\n${pick(cfg.services.find((s) => s.id === bk.service)?.name, L)}, ${human(bk.start, cfg.timezone, L)}`); // from the real state
+  }
   // revalidate everything the proposal relies on
   const service = cfg.services.find((s) => s.id === p.service);
   const old = p.original_id ? await db.getBookingOf(env.DB, cfg.id, p.original_id) : null;
@@ -538,11 +561,11 @@ export async function reject(env, cfg, b) {
   return { done: true, notified: await tellCustomer(env, cfg, b, r.cascaded ? "rejectedCascade" : "rejected") };
 }
 
-export async function cancel(env, cfg, b, by) {
+export async function cancel(env, cfg, b, by, via = null) {
   if (b.client !== cfg.id) return { done: false }; // never act on another business's booking
   // ONE transaction: the booking, the waiting replacement request of which it is the original (cascade, whoever
   // cancels: customer, owner page, owner button, automatic) and its own request if it is itself a waiting replacement.
-  const r = await db.cancelBooking(env.DB, cfg.id, b.id);
+  const r = await db.cancelBooking(env.DB, cfg.id, b.id, via);
   if (!r.ok) return { done: false };
   if (r.cascaded && by === "customer") await notifyOwner(env, cfg, `❌ Ακυρώθηκε και το αίτημα αλλαγής ραντεβού του +${b.phone} (ο πελάτης ακύρωσε το αρχικό).`, null, null, r.cascadedId);
   await dropEvent(env, cfg, b);

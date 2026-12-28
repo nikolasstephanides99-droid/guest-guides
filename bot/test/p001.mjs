@@ -525,6 +525,7 @@ test("NO FALSE CONFIRMATION: an 'action none' reply that claims a booking/confir
   assert.doesNotMatch(lastTo(PH2), /Έκλεισα/);
   // customer cancel: the success message comes from the real state, not from the model
   await say(g, PH, "ακύρωσε", { action: "cancel", booking_id: bookings(g.sqlite)[0].id, reply: "Θα σε δω αύριο, όλα καλά! (no claim here)" });
+  assert.notEqual(bookings(g.sqlite)[0].status, "cancelled", "model action alone cancels nothing"); await press(g, PH, proposalButtons(PH).yes);
   assert.equal(bookings(g.sqlite)[0].status, "cancelled"); assert.match(lastTo(PH), /Το ραντεβού σας ακυρώθηκε/);
 });
 test("FAQ still works: informational replies (hours, prices, policies, free slots, 'we will confirm') are passed through unchanged", async () => {

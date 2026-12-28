@@ -163,15 +163,22 @@ export async function terminateReplacement(db, client, newId, toRepl, toBooking,
 // transaction is cascaded; one created after it is refused (the original is no longer active), so no state is left
 // where the original is cancelled but a request is still waiting.
 // Returns { ok } (ok = this call cancelled it) and { cascaded } (a waiting replacement was cancelled with it).
-export async function cancelBooking(db, client, id) {
+// With `via` ({ proposalId, phone, ts }) this is a CUSTOMER cancellation: it only happens if an OPEN, unexpired 'cancel'
+// proposal of THIS tenant + phone points at this very booking, the booking belongs to that phone, and the proposal is
+// consumed in the same transaction (single use). Without `via` (owner page / owner button / automatic) nothing changes.
+export async function cancelBooking(db, client, id, via = null) {
   const gone = `EXISTS (SELECT 1 FROM bookings WHERE id=? AND status='cancelled')`; // (ids are globally unique; every statement is also client-scoped)
+  const gate = via ? ` AND phone=? AND EXISTS (SELECT 1 FROM proposals WHERE id=? AND client=? AND phone=? AND type='cancel' AND status='open' AND expires_at>? AND original_id=?)` : "";
+  const head = [db.prepare(`UPDATE bookings SET status='cancelled' WHERE id=? AND client=? AND status IN ('pending','confirmed')${gate}`).bind(...[id, client, ...(via ? [via.phone, via.proposalId, client, via.phone, via.ts ?? now(), id] : [])])];
+  if (via) head.push(db.prepare(`UPDATE proposals SET status='consumed' WHERE id=? AND client=? AND phone=? AND type='cancel' AND status='open' AND changes()=1`).bind(via.proposalId, client, via.phone));
   const res = await db.batch([
-    db.prepare(`UPDATE bookings SET status='cancelled' WHERE id=? AND client=? AND status IN ('pending','confirmed')`).bind(id, client),
+    ...head,
     db.prepare(`UPDATE bookings SET status='cancelled' WHERE client=? AND status='pending' AND id IN (SELECT new_id FROM replacements WHERE old_id=? AND client=? AND status='active') AND phone=(SELECT phone FROM bookings WHERE id=? AND client=?) AND ${gone}`).bind(client, id, client, id, client, id),
     db.prepare(`UPDATE replacements SET status='void' WHERE client=? AND old_id=? AND status='active' AND ${gone}`).bind(client, id, id),
     db.prepare(`UPDATE replacements SET status='void' WHERE client=? AND new_id=? AND status='active' AND ${gone}`).bind(client, id, id),
   ]);
   const ch = res.map((r) => r.meta.changes);
+  if (via) { if (ch[0] !== ch[1]) throw new Error("cancel consume inconsistent: " + ch.join(",")); ch.splice(1, 1); } // keep the usual indices
   let cascadedId = null;
   if (ch[0] === 1 && ch[1] === 1) cascadedId = (await db.prepare(`SELECT new_id FROM replacements WHERE client=? AND old_id=? AND status='void' ORDER BY ts DESC LIMIT 1`).bind(client, id).first())?.new_id ?? null;
   return { ok: ch[0] === 1, cascaded: ch[1] === 1, cascadedId };

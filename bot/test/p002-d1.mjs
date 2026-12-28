@@ -368,6 +368,26 @@ test("RACE: approve / reject / customer-cancel / owner-cancel / expire running t
   assert.ok(new Set([...outcomes].map((x) => x.split("  ")[0])).size >= 2, "the race produced different valid outcomes");
 });
 
+test("CUSTOMER CANCEL on real D1: booking + cascade + proposal consumed in ONE transaction; wrong phone / tenant / replay / expiry / fault change nothing", async () => {
+  const i = ++k, ph = `3579944${String(i).padStart(4, "0")}`, other = ph.slice(0, -1) + "9", s0 = base + (9500 + i * 12) * H;
+  const o = `co${i}`, nn = `cn${i}`; await db.addBooking(DB, bookingFor(o, s0, ph, "confirmed"));
+  assert.deepEqual(await db.requestReplacement(DB, bookingFor(nn, s0 + 5 * H, ph), o), { ok: true });
+  const mkp = async () => { const id = await newProposal("cancel", s0, ph, o); return id; };
+  let pid = await mkp(); const before = await snapshot();
+  assert.equal((await db.cancelBooking(DB, cfg.id, o, { proposalId: pid, phone: other })).ok, false);
+  assert.equal((await db.cancelBooking(DB, "clinic-b", o, { proposalId: pid, phone: ph })).ok, false);
+  assert.equal(await snapshot(), before); assert.equal(await pst(pid), "open");
+  const bad = { prepare: (q) => DB.prepare(q), batch: (l) => DB.batch([...l, DB.prepare("INSERT INTO nonexistent_table VALUES (1)")]) };
+  await assert.rejects(db.cancelBooking(bad, cfg.id, o, { proposalId: pid, phone: ph }), /nonexistent_table|D1_ERROR/);
+  assert.equal(await snapshot(), before, "fault => nothing changed"); assert.equal(await pst(pid), "open");
+  await DB.prepare("UPDATE proposals SET expires_at=? WHERE id=?").bind(Date.now() - 1, pid).run();
+  assert.equal((await db.cancelBooking(DB, cfg.id, o, { proposalId: pid, phone: ph })).ok, false); assert.equal(await st(o), "confirmed");
+  pid = await mkp(); // (the first proposal was cancelled by the new one: one open per customer)
+  const r = await db.cancelBooking(DB, cfg.id, o, { proposalId: pid, phone: ph });
+  assert.deepEqual([r.ok, r.cascaded], [true, true]); assert.deepEqual([await st(o), await st(nn), await rs(nn), await pst(pid)], ["cancelled", "cancelled", "void", "consumed"]);
+  assert.equal((await db.cancelBooking(DB, cfg.id, o, { proposalId: pid, phone: ph })).ok, false, "replay");
+});
+
 let failed = 0;
 for (const [name, fn] of tests) {
   try { await fn(); process.stdout.write(`  ✓ ${name}\n`); }

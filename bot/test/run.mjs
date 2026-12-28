@@ -88,6 +88,8 @@ assert.equal(sent.length, before, "paused");
 // 5) cancel by customer
 nextAI = JSON.stringify({ reply: "Ακυρώθηκε.", action: "cancel", booking_id: bid, lang: "el" });
 await brain.onCustomer(env, cfg, wh("35799111111", "ακύρωση", "w7"), "https://bot");
+assert.equal((await db.getBooking(DB, bid)).status, "confirmed", "the model alone cannot cancel");
+{ const cp = sent.filter((m) => m.to === "35799111111" && m.type === "interactive").at(-1); await brain.onCustomer(env, cfg, wh("35799111111", "", "w7b", cp.interactive.action.buttons[0].reply.id), "https://bot"); }
 assert.equal((await db.getBooking(DB, bid)).status, "cancelled");
 
 // 6) retention purge
