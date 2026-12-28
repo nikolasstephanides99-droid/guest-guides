@@ -158,16 +158,14 @@ function toChat(rows) {
 
 // Free slots for the next booking_days (calendar + our own pending/confirmed bookings).
 // `exclude` = the customer's own booking being moved: it must not block its own replacement
-// (neither our row nor its Google Calendar event). Every other booking still blocks.
+// (our row, and the Google Calendar event with exactly its stored event id). Every other booking/event still blocks.
 export async function availability(env, cfg, minutes, exclude = null) {
   const from = Date.now(), to = from + ((cfg.booking_days || 14) + 1) * 864e5;
   const busy = (await db.activeBookings(env.DB, cfg.id, from, to)).filter((b) => b.id !== exclude?.id).map((b) => ({ start: b.start, end: b.end }));
   if (gcal.enabled(env, cfg)) {
-    let skip = !!(exclude && exclude.gcal_id); // drop exactly one calendar block: the old booking's own event
-    for (const x of await gcal.busy(env, cfg, from, to)) {
-      if (skip && x.start === exclude.start && x.end === exclude.end) { skip = false; continue; }
-      busy.push(x);
-    }
+    // Only the event whose ID is stored on the original booking is ignored. Without a stored event id nothing is
+    // ignored (the slot stays blocked: safe). If the calendar cannot be read the error propagates (fail safely).
+    busy.push(...(exclude?.gcal_id ? await gcal.busyExcludingEvent(env, cfg, from, to, exclude.gcal_id) : await gcal.busy(env, cfg, from, to)));
   }
   return freeSlots(cfg, busy, from, minutes || cfg.slot_minutes);
 }
@@ -248,13 +246,15 @@ async function requestBooking(env, cfg, phone, out, lang, contact, origin, repla
     // a replacement is ALWAYS created pending: it becomes confirmed only through the atomic swap
     status: replaces ? "pending" : cfg.confirm_mode === "owner" ? "pending" : "confirmed",
   };
-  if (replaces && !(await db.openReplacement(env.DB, { newId: b.id, oldId: replaces.id, client: cfg.id, phone }))) {
-    return { ok: false, open: true }; // a request for this appointment is already waiting (or the original is gone)
-  }
-  // The database decides who gets the slot: one atomic insert that fails if anything else overlaps.
-  if (!(await db.addBooking(env.DB, b, replaces?.id ?? null))) {
-    if (replaces) await db.claimReplacement(env.DB, b.id, "void");
-    return { ok: false, slots: await availability(env, cfg, service.minutes, replaces).catch(() => slots) };
+  if (replaces) {
+    if (await db.activeReplacementForOld(env.DB, cfg.id, replaces.id)) return { ok: false, open: true };
+    // booking + request are inserted in ONE transaction: both or neither
+    const q = await db.requestReplacement(env.DB, b, replaces.id);
+    if (!q.ok && q.reason === "open") return { ok: false, open: true }; // lost a race with another request
+    if (!q.ok) return { ok: false, slots: await availability(env, cfg, service.minutes, replaces).catch(() => slots) };
+  } else if (!(await db.addBooking(env.DB, b))) {
+    // The database decides who gets the slot: one atomic insert that fails if anything else overlaps.
+    return { ok: false, slots: await availability(env, cfg, service.minutes).catch(() => slots) };
   }
   if (replaces && cfg.confirm_mode !== "owner") { // automatic mode: swap immediately
     const r = await confirmReplacement(env, cfg, b);
@@ -317,11 +317,26 @@ export async function confirm(env, cfg, b) {
   return { done: true, notified, calendar };
 }
 
+// Ends a waiting request without touching the original. `tell` = inform the customer that the original stays.
+async function closeReplacement(env, cfg, rep, to, tell = true) {
+  if (!(await db.claimReplacement(env.DB, rep.new_id, to))) return false;
+  const nu = await db.getBooking(env.DB, rep.new_id);
+  if (!(await db.moveBooking(env.DB, rep.new_id, ["pending"], to === "expired" ? "expired" : "cancelled"))) return false;
+  await dropEvent(env, cfg, nu);
+  if (tell) await tellCustomer(env, cfg, nu, to === "expired" ? "keepOldExpired" : "keepOld", await db.getBooking(env.DB, rep.old_id));
+  return true;
+}
+
 // Approve a reschedule: ONE transaction cancels the original and confirms the replacement, or does nothing.
 async function confirmReplacement(env, cfg, b) {
   const rep = await db.replacementForNew(env.DB, b.id);
   const f = await db.finalizeReplacement(env.DB, b.id);
-  if (!f.ok) return { done: false };
+  if (!f.ok) {
+    // stale approval: refuse it, and close a request that can never be approved any more
+    if (f.reason === "expired") await closeReplacement(env, cfg, rep, "expired");
+    else if (f.reason === "original_gone") await closeReplacement(env, cfg, rep, "void", false);
+    return { done: false };
+  }
   const old = await db.getBooking(env.DB, rep.old_id);
   const nu = await db.getBooking(env.DB, b.id);
   const calendar = await syncEvent(env, cfg, nu);
@@ -350,13 +365,12 @@ export async function cancel(env, cfg, b, by) {
   // (1) b is a waiting replacement: end the request first; the ORIGINAL is never touched.
   const own = await db.replacementForNew(env.DB, b.id);
   if (own?.client === cfg.id && own.status === "active" && !(await db.claimReplacement(env.DB, b.id, "void"))) return { done: false };
-  // (2) the customer explicitly cancels an original that has a waiting replacement: cancel that request too.
-  if (by === "customer") {
-    const waiting = await db.activeReplacementForOld(env.DB, cfg.id, b.id);
-    if (waiting && (await db.claimReplacement(env.DB, waiting.new_id, "void"))) {
-      if (await db.moveBooking(env.DB, waiting.new_id, ["pending"], "cancelled")) {
-        await notifyOwner(env, cfg, `❌ Ακυρώθηκε και το αίτημα αλλαγής ραντεβού του +${b.phone} (ο πελάτης ακύρωσε το αρχικό).`, null, null, waiting.new_id);
-      }
+  // (2) the original is cancelled by ANYONE (customer, owner page, owner button, automatic): any waiting
+  // replacement request for it is cancelled too, so it can never be approved afterwards.
+  const waiting = await db.activeReplacementForOld(env.DB, cfg.id, b.id);
+  if (waiting && (await db.claimReplacement(env.DB, waiting.new_id, "void"))) {
+    if (await db.moveBooking(env.DB, waiting.new_id, ["pending"], "cancelled")) {
+      if (by === "customer") await notifyOwner(env, cfg, `❌ Ακυρώθηκε και το αίτημα αλλαγής ραντεβού του +${b.phone} (ο πελάτης ακύρωσε το αρχικό).`, null, null, waiting.new_id);
     }
   }
   if (!(await db.moveBooking(env.DB, b.id, ["pending", "confirmed"], "cancelled"))) return { done: false };
@@ -369,16 +383,11 @@ export async function cancel(env, cfg, b, by) {
   return { done: true, notified: await tellCustomer(env, cfg, b, "cancelled") };
 }
 
-// Hourly: requests nobody answered in time are closed; the original appointment simply stays.
+// Hourly clean-up of requests past their expires_at (approval enforces the same deadline by itself).
 export async function expireReplacements(env, clients) {
-  for (const rep of await db.staleReplacements(env.DB, Date.now() - 24 * 3600e3)) {
+  for (const rep of await db.staleReplacements(env.DB)) {
     const cfg = clients.find((c) => c.id === rep.client);
-    if (!cfg) continue;
-    if (!(await db.claimReplacement(env.DB, rep.new_id, "expired"))) continue;
-    const nu = await db.getBooking(env.DB, rep.new_id);
-    if (!(await db.moveBooking(env.DB, rep.new_id, ["pending"], "expired"))) continue;
-    await dropEvent(env, cfg, nu);
-    await tellCustomer(env, cfg, nu, "keepOldExpired", await db.getBooking(env.DB, rep.old_id));
+    if (cfg) await closeReplacement(env, cfg, rep, "expired");
   }
 }
 

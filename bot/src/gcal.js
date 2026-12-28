@@ -57,6 +57,20 @@ export async function busy(env, cfg, from, to) {
   return (j.calendars?.[cfg.gcal_id]?.busy || []).map((b) => ({ start: Date.parse(b.start), end: Date.parse(b.end) }));
 }
 
+// Busy intervals like busy(), but ignoring the single event whose ID is `skipEventId` (the original booking's own
+// event during a reschedule). Uses events.list because freeBusy carries no event identity. Fails safely:
+// a read error, or more events than fit one page, throws instead of guessing.
+export async function busyExcludingEvent(env, cfg, from, to, skipEventId) {
+  const q = new URLSearchParams({ timeMin: new Date(from).toISOString(), timeMax: new Date(to).toISOString(), singleEvents: "true", showDeleted: "false", maxResults: "250" });
+  const j = await retryOnce(() => call(env, `/calendars/${encodeURIComponent(cfg.gcal_id)}/events?${q}`, "GET"));
+  if (j.nextPageToken) throw new Error("Calendar has too many events to exclude one safely");
+  const at = (x) => Date.parse(x?.dateTime || x?.date);
+  return (j.items || [])
+    .filter((e) => e.id !== skipEventId && e.status !== "cancelled" && e.transparency !== "transparent")
+    .map((e) => ({ start: at(e.start), end: at(e.end) }))
+    .filter((x) => Number.isFinite(x.start) && Number.isFinite(x.end));
+}
+
 // Idempotent: the event id is derived from the booking id, so a retry (or the hourly sync) that hits
 // "409 already exists" means the first attempt did succeed. Throws only on a real failure.
 export async function createEvent(env, cfg, b, title) {

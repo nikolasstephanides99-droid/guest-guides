@@ -5,7 +5,8 @@
   "scripts": {
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
-    "test": "node test/run.mjs && node test/phase0.mjs && node test/p002.mjs"
+    "test": "node test/run.mjs && node test/phase0.mjs && node test/p002.mjs",
+    "test:d1": "node test/p002-d1.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0"
