@@ -201,6 +201,11 @@ export async function activeReplacementNewIds(db, client) {
   const { results } = await db.prepare(`SELECT new_id FROM replacements WHERE client=? AND status='active'`).bind(client).all();
   return new Set(results.map((r) => r.new_id));
 }
+// new_id -> start of the ORIGINAL appointment it would replace (business page: the owner must see what is being moved). Tenant-scoped on both sides.
+export async function activeReplacementOriginalStarts(db, client) {
+  const { results } = await db.prepare(`SELECT r.new_id, o.start FROM replacements r JOIN bookings o ON o.id=r.old_id AND o.client=r.client WHERE r.client=? AND r.status='active'`).bind(client).all();
+  return new Map(results.map((r) => [r.new_id, r.start]));
+}
 
 export async function staleReplacements(db, ts = now()) {
   const { results } = await db.prepare(`SELECT * FROM replacements WHERE status='active' AND expires_at<=? LIMIT 50`).bind(ts).all();

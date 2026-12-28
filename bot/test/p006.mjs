@@ -187,6 +187,14 @@ test("COST: a normal message / proposal / Yes press / status question stay insid
   assert.equal(out.dup.wa + out.dup.ai + out.dup.google, 0, "a duplicate webhook costs no AI, calendar or WhatsApp request");
 });
 
+test("UX: the business page shows WHAT a change request would move, per tenant; no reason, no excerpts", async () => {
+  const f = fresh({}, { confirm_mode: "owner" }); const O = await bookConfirmed(f); const N = await askReschedule(f, O, 6);
+  const html = await (await business(bizReq(f.cfg, await bizSession(f.env, f.cfg)), f.env, f.cfg, new URL(`https://bot/b/${f.cfg.id}`))).text();
+  const oldStart = bk(f.sqlite, O).start; assert.match(html, /Αίτημα αλλαγής/);
+  const { human } = await import("../src/slots.js"); assert.ok(html.includes(`Μετακίνηση από: ${human(oldStart, f.cfg.timezone)}`), "original time shown");
+  const B = { ...f.cfg, id: "clinic-b" }; const other = await (await business(bizReq(B, await bizSession(f.env, B)), f.env, B, new URL(`https://bot/b/${B.id}`))).text(); assert.ok(!other.includes("Μετακίνηση από"), "tenant isolation");
+});
+
 for (const [name, fn] of tests.filter(([n]) => !process.env.ONLY || new RegExp(process.env.ONLY).test(n))) {
   try { await fn(); process.stdout.write(`  ✓ ${name}\n`); }
   catch (e) { failed++; process.stdout.write(`  ✗ ${name}\n    ${String(e.stack || e).split("\n").slice(0, 9).join("\n    ")}\n`); }
