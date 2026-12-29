@@ -1,0 +1,42 @@
+{
+  "id": "staging-gym",
+  "profession": "gym (synthetic staging business)",
+  "name": { "el": "Γυμναστήριο Δοκιμής (staging)", "en": "Test Gym (staging)", "ru": "Тестовый зал (staging)" },
+  "address": "Synthetic Street 1, Limassol (staging, not a real place)",
+  "timezone": "Asia/Nicosia",
+  "wa_phone_id": "<STAGING-PHONE-NUMBER-ID>",
+  "owner_phone": "<TESTER-OWNER-PHONE-DIGITS-ONLY>",
+  "gcal_id": "<STAGING-CALENDAR-ID>",
+  "confirm_mode": "owner",
+  "slot_minutes": 30,
+  "min_notice_hours": 1,
+  "booking_days": 14,
+  "hours": {
+    "mon": ["07:00-21:00"], "tue": ["07:00-21:00"], "wed": ["07:00-21:00"], "thu": ["07:00-21:00"],
+    "fri": ["07:00-21:00"], "sat": ["09:00-14:00"], "sun": []
+  },
+  "hours_text": "Mon-Fri 07:00-21:00; Sat 09:00-14:00; closed Sunday.",
+  "closed_dates": [],
+  "services": [
+    { "id": "trial", "name": { "el": "Δοκιμαστική προπόνηση", "en": "Trial session", "ru": "Пробная тренировка" }, "minutes": 30, "price": "free" },
+    { "id": "personal", "name": { "el": "Προσωπική προπόνηση", "en": "Personal training", "ru": "Персональная тренировка" }, "minutes": 60, "price": "STAGING-PRICE-1" },
+    { "id": "class", "name": { "el": "Ομαδικό μάθημα", "en": "Group class", "ru": "Групповое занятие" }, "minutes": 60, "price": "STAGING-PRICE-2" }
+  ],
+  "info": "Synthetic staging gym. Lockers available. Prices above are placeholders for testing only.",
+  "faq": [
+    { "q": "What time do you open?", "a": "Mon-Fri 07:00-21:00; Sat 09:00-14:00; closed Sunday." },
+    { "q": "Do you have parking?", "a": "Yes, free parking next to the building." }
+  ],
+  "forbidden": ["diagnosis or medical advice", "prices not listed above", "discounts", "comments about other gyms"],
+  "ai_disclosure": {
+    "el": "Γεια σας! Είμαι ο ψηφιακός βοηθός (AI) του γυμναστηρίου. Μπορώ να κλείσω ραντεβού και να απαντήσω σε ερωτήσεις. Για άνθρωπο γράψτε \"human\".",
+    "en": "Hello! I am the gym's AI assistant. I can book a session and answer questions. For a person, type \"human\".",
+    "ru": "Здравствуйте! Я AI-ассистент зала. Могу записать на занятие и ответить на вопросы. Чтобы связаться с человеком, напишите \"human\"."
+  },
+  "handoff_text": {
+    "el": "Ενημέρωσα το γυμναστήριο. Κάποιος θα επικοινωνήσει μαζί σας.",
+    "en": "I have informed the gym. Someone will contact you.",
+    "ru": "Я передал(а) ваш вопрос в зал. Сотрудник свяжется с вами."
+  },
+  "reminder_template": ""
+}

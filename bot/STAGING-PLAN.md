@@ -119,4 +119,4 @@
 - Το retention (cron) δεν «επαναφέρει» δεδομένα που έχουν ήδη σβηστεί.
 
 ## 10. Σχετικά έγγραφα
-`docs/AI-RELIABILITY.md`, `docs/UX-REVIEW.md`, `docs/COST-REPORT.md`, `docs/COMMERCIAL-READINESS.md`, `README.md`.
+`staging/STAGING-SETUP-CHECKLIST.md` (εκτελέσιμη λίστα βημάτων για staging γυμναστηρίου), `staging/*.template`, `docs/AI-RELIABILITY.md`, `docs/UX-REVIEW.md`, `docs/COST-REPORT.md`, `docs/COMMERCIAL-READINESS.md`, `README.md`.
