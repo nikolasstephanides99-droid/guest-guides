@@ -285,11 +285,13 @@ export async function logDelivery(db, d) {
 
 const RANK = { accepted: 1, sent: 2, delivered: 3, read: 4 };
 // Meta status webhooks can arrive out of order: never downgrade, and "failed" always wins over "sent".
-export async function setDeliveryStatus(db, waId, status, error = null) {
-  const row = await db.prepare(`SELECT id, status FROM deliveries WHERE wa_id=?`).bind(waId).first();
+// Tenant-scoped on BOTH the lookup and the update: a receipt that arrives for one business can never touch another's row.
+export async function setDeliveryStatus(db, client, waId, status, error = null) {
+  if (typeof client !== "string" || !client) return false;
+  const row = await db.prepare(`SELECT id, status FROM deliveries WHERE wa_id=? AND client=?`).bind(waId, client).first();
   if (!row) return false;
   if (status !== "failed" && (RANK[status] || 0) <= (RANK[row.status] || 0)) return false;
-  await db.prepare(`UPDATE deliveries SET status=?, error=COALESCE(?, error) WHERE id=?`).bind(String(status).slice(0, 20), safeDeliveryError(error), row.id).run();
+  await db.prepare(`UPDATE deliveries SET status=?, error=COALESCE(?, error) WHERE id=? AND client=?`).bind(String(status).slice(0, 20), safeDeliveryError(error), row.id, client).run();
   return true;
 }
 

@@ -10,6 +10,7 @@ import { tsToLocal, strictLocalToTs } from "../src/slots.js";
 import { parseWebhook, parseStatuses, verifySignature } from "../src/wa.js";
 import { business, admin } from "../src/pages.js";
 import worker from "../src/index.js";
+import CLIENTS from "../clients/index.js";
 import { makeDB } from "./fakes.mjs";
 
 const SECRETS = ["admin-secret-XYZ", "sess-secret-XYZ", "WATOK_SECRET_XYZ", "app-secret-XYZ"];
@@ -250,6 +251,36 @@ test("STATUS INTENT (wired): a clear status question is answered from the DB wit
   const d = fresh(); const m = wh(PH, "Τι ραντεβού έχω;", "dup-status"); await brain.onCustomer(d.env, d.cfg, m, "https://bot"); await brain.onCustomer(d.env, d.cfg, m, "https://bot"); assert.equal(textsTo(PH).filter((x) => /Δεν υπάρχει|καταχωρ/.test(x)).length, 1, "duplicate webhook: one answer");
   // the text is neither stored raw as a sensitive item nor does the model see it
   assert.equal(d.ai.calls, 0);
+});
+
+test("CROSS-TENANT receipts and OWNER ROUTING (signed Worker route, two synthetic tenants, non-empty owner phones)", async () => {
+  const A = CLIENTS[0], origOwner = A.owner_phone, B = { ...A, id: "clinic-b", wa_phone_id: "PID-B", owner_phone: "35799000002" };
+  A.owner_phone = OWNER; CLIENTS.push(B);
+  try {
+    const f = fresh(); // tenant A = dental-sample on PID (env WA_PHONE_ID), tenant B on PID-B
+    const dl = (client, wa) => f.sqlite.prepare("INSERT INTO deliveries (client,phone,kind,ref,wa_id,status,error,ts) VALUES (?,?,?,?,?,?,?,?)").run(client, PH, "reply", null, wa, "accepted", null, Date.now());
+    dl("dental-sample", "wamid.A1"); dl("clinic-b", "wamid.B1");
+    const st = (pid, id, status, code) => ({ entry: [{ changes: [{ value: { metadata: { phone_number_id: pid }, statuses: [{ id, status, ...(code ? { errors: [{ code }] } : {}) }] } }] }] });
+    const get = (id) => ({ ...rows(f.sqlite, "SELECT status,error FROM deliveries WHERE wa_id=?", id)[0] });
+    await route(f.env, st("PID-B", "wamid.A1", "failed", 131026)); assert.deepEqual(get("wamid.A1"), { status: "accepted", error: null }, "B cannot update A's receipt");
+    await route(f.env, st("PID", "wamid.B1", "delivered")); assert.equal(get("wamid.B1").status, "accepted", "A cannot update B's receipt");
+    await route(f.env, st("PID", "wamid.A1", "delivered")); await route(f.env, st("PID-B", "wamid.B1", "delivered"));
+    assert.equal(get("wamid.A1").status, "delivered"); assert.equal(get("wamid.B1").status, "delivered", "each tenant updates its own");
+    // the DB function itself refuses a missing / foreign client
+    assert.equal(await db.setDeliveryStatus(f.env.DB, "clinic-b", "wamid.A1", "read"), false); assert.equal(await db.setDeliveryStatus(f.env.DB, "", "wamid.A1", "read"), false); assert.equal(await db.setDeliveryStatus(f.env.DB, undefined, "wamid.A1", "read"), false); assert.equal(get("wamid.A1").status, "delivered");
+    await route(f.env, st("UNKNOWN", "wamid.A1", "read")); assert.equal(get("wamid.A1").status, "delivered", "unknown tenant rejected");
+    // owner routing: each owner controls only their own business's bookings
+    const now = Date.now(); const put = (id, client) => f.sqlite.prepare("INSERT INTO bookings (id,client,phone,name,service,reason,start,end,status,created) VALUES (?,?,?,?,?,?,?,?,?,?)").run(id, client, PH, "Μαρία Π.", "cleaning", "", now + 5 * 864e5, now + 5 * 864e5 + 3600e3, "pending", now);
+    put("bkA", "dental-sample"); put("bkB", "clinic-b");
+    const ownerBtn = (pid, from, id, action) => msgs(pid, { from, id, type: "interactive", interactive: { type: "button_reply", button_reply: { id: `${action}:${id}`, title: "x" } } });
+    f.ai.next = J({ reply: "ok" });
+    await route(f.env, ownerBtn("PID", "35799000002", "bkA", "ok")); assert.equal(bk(f.sqlite, "bkA").status, "pending", "B's owner has no power on A's number");
+    await route(f.env, ownerBtn("PID-B", OWNER, "bkB", "ok")); assert.equal(bk(f.sqlite, "bkB").status, "pending", "A's owner has no power on B's number");
+    await route(f.env, ownerBtn("PID", OWNER, "bkB", "ok")); assert.equal(bk(f.sqlite, "bkB").status, "pending", "A's owner cannot approve B's booking even on A's number");
+    await route(f.env, ownerBtn("PID-B", "35799000002", "bkA", "ok")); assert.equal(bk(f.sqlite, "bkA").status, "pending", "B's owner cannot approve A's booking even on B's number");
+    await route(f.env, ownerBtn("PID", OWNER, "bkA", "ok")); assert.equal(bk(f.sqlite, "bkA").status, "confirmed", "A's owner approves A's booking");
+    await route(f.env, ownerBtn("PID-B", "35799000002", "bkB", "no")); assert.equal(bk(f.sqlite, "bkB").status, "rejected", "B's owner rejects B's booking");
+  } finally { A.owner_phone = origOwner; CLIENTS.pop(); }
 });
 
 for (const [name, fn] of tests.filter(([n]) => !process.env.ONLY || new RegExp(process.env.ONLY).test(n))) {

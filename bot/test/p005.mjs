@@ -216,7 +216,7 @@ test("DUPLICATE and OUT-OF-ORDER webhooks: the same id twice at once = one reply
   const same = btn(PH, yesId, p0.yes); await Promise.all([brain.onCustomer(f.env, f.cfg, same, "https://bot"), brain.onCustomer(f.env, f.cfg, same, "https://bot")]); assert.equal(bk(f.sqlite, b).status, "cancelled");
   // statuses for ids we never sent / arriving first
   for (const p of [{ entry: [{ changes: [{ value: { statuses: [{ id: "wamid.unknown", status: "delivered", recipient_id: PH }] } }] }] }, { entry: [] }, {}, { entry: [{ changes: [{ value: { messages: [{ from: PH, id: "x", type: "text" }] } }] }] }, { entry: [{ changes: [{ value: { messages: [null, 5, "x"] } }] }] }]) {
-    await assert.doesNotReject(async () => { for (const s of parseStatuses(p)) await db.setDeliveryStatus(f.env.DB, s.id, s.status, null); for (const x of parseWebhook(p)) if (!x.ignore) await brain.onCustomer(f.env, f.cfg, x, "https://bot"); });
+    await assert.doesNotReject(async () => { for (const s of parseStatuses(p)) await db.setDeliveryStatus(f.env.DB, f.cfg.id, s.id, s.status, null); for (const x of parseWebhook(p)) if (!x.ignore) await brain.onCustomer(f.env, f.cfg, x, "https://bot"); });
   }
 });
 const askCancel = async (f, id, phone = PH) => { await say(f, phone, "ακύρωση", { action: "cancel", booking_id: id }); return proposalButtons(phone); };

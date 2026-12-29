@@ -65,8 +65,9 @@ async function handle(env, clients, body, origin) {
   const byPhoneId = (id) => (typeof id === "string" && id ? clients.find((c) => c.wa_phone_id === id) : undefined);
   // Delivery receipts for messages we sent: update the real outcome (sent/delivered/read/failed).
   for (const st of wa.parseStatuses(body)) {
-    if (!byPhoneId(st.phoneId)) continue;
-    await db.setDeliveryStatus(env.DB, st.id, st.status, st.status === "failed" ? String(st.code ?? "failed") : null).catch((e) => logErr("status error", e));
+    const scfg = byPhoneId(st.phoneId);
+    if (!scfg) continue; // unknown tenant: rejected
+    await db.setDeliveryStatus(env.DB, scfg.id, st.id, st.status, st.status === "failed" ? String(st.code ?? "failed") : null).catch((e) => logErr("status error", e));
   }
   for (const msg of wa.parseWebhook(body)) {
     if (msg.ignore) continue; // reactions

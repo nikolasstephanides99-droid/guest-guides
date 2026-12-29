@@ -259,10 +259,10 @@ test("status receipts update the real outcome and never go backwards", async () 
   const wid = sqlite.prepare("SELECT wa_id FROM deliveries WHERE kind='reply'").get().wa_id;
   const st = (status, code) => parseStatuses({ entry: [{ changes: [{ value: { statuses: [{ id: wid, status, errors: code ? [{ code }] : undefined }] } }] }] })[0];
   assert.equal(st("failed", 131026).code, 131026);
-  await db.setDeliveryStatus(env.DB, wid, "delivered");
-  await db.setDeliveryStatus(env.DB, wid, "sent"); // late, older receipt
+  await db.setDeliveryStatus(env.DB, cfg.id, wid, "delivered");
+  await db.setDeliveryStatus(env.DB, cfg.id, wid, "sent"); // late, older receipt
   assert.equal(sqlite.prepare("SELECT status FROM deliveries WHERE wa_id=?").get(wid).status, "delivered");
-  await db.setDeliveryStatus(env.DB, wid, "failed", "131026");
+  await db.setDeliveryStatus(env.DB, cfg.id, wid, "failed", "131026");
   assert.deepEqual({ ...sqlite.prepare("SELECT status, error FROM deliveries WHERE wa_id=?").get(wid) }, { status: "failed", error: "131026" });
 });
 
